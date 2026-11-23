@@ -1102,6 +1102,89 @@ class TestPlaygroundIntegration(unittest.TestCase):
         with self.assertRaises(ConfigError):
             load_config(self.root)
 
+    def test_inject_playground_site_header(self):
+        from publishing.config import load_config
+        from publishing.site import inject_playground_site_header
+        config = load_config(self.root)
+        dist = self.out / "dist"
+        (dist / "en" / "first").mkdir(parents=True, exist_ok=True)
+        (dist / "ru" / "first").mkdir(parents=True, exist_ok=True)
+        (dist / "playground").mkdir(parents=True, exist_ok=True)
+
+        en_page = (
+            '<!DOCTYPE html><html lang="en" dir="ltr" data-theme="dark" data-has-toc data-has-sidebar class="astro-g5ptsecz">'
+            '<head>'
+            '<link rel="shortcut icon" href="/favicon.svg" type="image/svg+xml"/>'
+            '<template id="theme-icons"><svg class="light"></svg><svg class="dark"></svg><svg class="auto"></svg></template>'
+            '<link rel="stylesheet" href="/_astro/print.123.css" media="print">'
+            '<link rel="stylesheet" href="/_astro/common.456.css">'
+            '<script type="module" src="/_astro/page.789.js"></script>'
+            '</head>'
+            '<body>'
+            '<header class="header astro-yntsjkba"><div class="header astro-by6fddyj">'
+            '<div class="title-wrapper sl-flex astro-by6fddyj">'
+            '<a href="/en/" class="site-title sl-flex astro-6rvad3va"><span class="astro-6rvad3va" translate="no">Course EN</span></a>'
+            '</div>'
+            '<div class="sl-flex print:hidden astro-by6fddyj">'
+            '<site-search class="astro-by6fddyj astro-b5kgnn7o" data-translations="{&quot;placeholder&quot;:&quot;Search&quot;}">'
+            '<button data-open-modal disabled aria-label="Search"><span aria-hidden="true">Search</span></button>'
+            '<dialog aria-label="Search"><div class="dialog-frame"><button data-close-modal>Cancel</button><div id="starlight__search"></div></div></dialog>'
+            '</site-search>'
+            '<script type="module" src="/_astro/Search.abc.js"></script>'
+            '</div>'
+            '<div class="sl-hidden md:sl-flex print:hidden right-group astro-by6fddyj">'
+            '<div class="sl-flex social-icons astro-by6fddyj"></div>'
+            '<a class="cv-rainbow-link cv-rainbow-header" href="/playground/">Execution Playground</a>'
+            '<starlight-theme-select><label><span class="sr-only">Select theme</span>'
+            '<svg class="icon label-icon"></svg>'
+            '<select><option value="dark">Dark</option><option value="light">Light</option><option value="auto" selected>Auto</option></select>'
+            '</label></starlight-theme-select>'
+            '<starlight-lang-select><label><span class="sr-only">Select language</span>'
+            '<select><option value="/en/first/" selected>English</option><option value="/ru/first/">Русский</option></select>'
+            '</label></starlight-lang-select>'
+            '<script type="module">var e=class extends HTMLElement{};customElements.define(`starlight-lang-select`,e);</script>'
+            '</div></div></header>'
+            '</body></html>'
+        )
+        ru_page = (
+            en_page
+            .replace('href="/en/"', 'href="/ru/"')
+            .replace('Course EN', 'Курс RU')
+            .replace('&quot;Search&quot;', '&quot;Поиск&quot;')
+            .replace('aria-label="Search"', 'aria-label="Поиск"')
+            .replace('>Search<', '>Поиск<')
+            .replace('>Cancel<', '>Отменить<')
+            .replace('>Select theme<', '>Выберите тему<')
+            .replace('>Dark<', '>Тёмная<')
+            .replace('>Light<', '>Светлая<')
+            .replace('>Auto<', '>Авто<')
+            .replace('>Select language<', '>Выберите язык<')
+        )
+        (dist / "en" / "first" / "index.html").write_text(en_page, encoding="utf-8")
+        (dist / "ru" / "first" / "index.html").write_text(ru_page, encoding="utf-8")
+        (dist / "playground" / "index.html").write_text(
+            '<!doctype html>\n<html lang="en" data-theme="dark">\n'
+            '<script>\nconst query = new URLSearchParams(location.search);\n</script>\n'
+            '<link rel="stylesheet" href="player.css">\n'
+            '<link rel="stylesheet" href="playground.css">\n'
+            '<script defer src="playground.js"></script>\n'
+            '<body>\n  <div id="playground-root" class="pg-shell"></div>\n</body>\n</html>\n',
+            encoding="utf-8",
+        )
+
+        self.assertTrue(inject_playground_site_header(dist, config))
+        pg_html = (dist / "playground" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('<header class="header astro-yntsjkba">', pg_html)
+        self.assertIn('/_astro/common.456.css', pg_html)
+        self.assertIn('/_astro/Search.abc.js', pg_html)
+        self.assertIn('<template id="theme-icons">', pg_html)
+        self.assertNotIn('cv-rainbow-header', pg_html)
+        self.assertIn('<option value="en" selected class="astro-2z5xp7gb">English</option>', pg_html)
+        self.assertIn('<option value="ru" class="astro-2z5xp7gb">Русский</option>', pg_html)
+        self.assertIn('"Курс RU"', pg_html)
+        self.assertIn('"Выберите тему"', pg_html)
+        self.assertIn('id="playground-root"', pg_html)
+
 
 if __name__ == "__main__":
     unittest.main()

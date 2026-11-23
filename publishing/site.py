@@ -500,6 +500,314 @@ def write_site_project(out_dir: Path, files: dict[str, str], copy_list,
         keep.write_bytes(b"")
 
 
+def inject_playground_site_header(dist_dir: Path, config) -> bool:
+    """Inject the main-page Starlight header (without the playground button)
+    and its assets into ``dist/<playground.route>/index.html``.
+    """
+    import html as _html
+    import re as _re
+
+    pg = getattr(config, "playground", None)
+    if pg is None:
+        return False
+    pg_html_path = dist_dir / Path(*pg.route.strip("/").split("/")) / "index.html"
+    if not pg_html_path.is_file():
+        return False
+
+    def _find_locale_page(lang_code: str) -> str | None:
+        lang_dir = dist_dir / lang_code
+        if not lang_dir.is_dir():
+            return None
+        for p in sorted(lang_dir.rglob("index.html")):
+            try:
+                txt = p.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            if '<header class="header' in txt and "<starlight-theme-select>" in txt:
+                return txt
+        return None
+
+    default_lang = config.default_language
+    default_page = _find_locale_page(default_lang)
+    if default_page is None:
+        return False
+
+    header_m = _re.search(r'<header class="header\b.*?</header>', default_page, _re.S)
+    head_m = _re.search(r"<head>(.*?)</head>", default_page, _re.S)
+    if header_m is None or head_m is None:
+        return False
+
+    head_inner = head_m.group(1)
+    header_html = header_m.group(0)
+
+    # Exclude any .cv-rainbow-header link if present in static HTML.
+    header_html = _re.sub(
+        r'<a\b[^>]*\bcv-rainbow-header\b[^>]*>.*?</a>',
+        "",
+        header_html,
+        flags=_re.S,
+    )
+
+    # Extract Starlight head assets (favicon, theme-icons template, _astro CSS & page JS).
+    head_snippets: list[str] = []
+    fav_m = _re.search(r'<link\b[^>]*\brel="shortcut icon"[^>]*>', head_inner)
+    if fav_m:
+        head_snippets.append(fav_m.group(0))
+    tmpl_m = _re.search(r'<template id="theme-icons">.*?</template>', head_inner, _re.S)
+    if tmpl_m:
+        head_snippets.append(tmpl_m.group(0))
+    for link_m in _re.finditer(r'<link\b[^>]*\brel="stylesheet"[^>]*>', head_inner):
+        tag = link_m.group(0)
+        if "/_astro/" in tag:
+            head_snippets.append(tag)
+    for scr_m in _re.finditer(r'<script\b[^>]*\bsrc="[^"]*/_astro/page\.[^"]*"[^>]*></script>', head_inner):
+        head_snippets.append(scr_m.group(0))
+
+    # Collect per-language header strings from each built locale page.
+    locales_data: dict[str, dict] = {}
+    for lang in config.languages:
+        page_txt = _find_locale_page(lang.code) or default_page
+        hm = _re.search(r'<header class="header\b.*?</header>', page_txt, _re.S)
+        h_txt = hm.group(0) if hm else header_html
+
+        title_href = f"/{lang.code}/"
+        title_text = config.site_title.get(lang.code, "")
+        tm = _re.search(
+            r'<a\s+href="([^"]+)"[^>]*\bclass="[^"]*\bsite-title\b[^"]*"[^>]*>\s*<span[^>]*>(.*?)</span>\s*</a>',
+            h_txt,
+            _re.S,
+        )
+        if tm:
+            title_href = _html.unescape(tm.group(1))
+            title_text = _html.unescape(tm.group(2))
+
+        search_placeholder = "Search"
+        sm = _re.search(r'<site-search\b[^>]*\bdata-translations="([^"]*)"', h_txt)
+        if sm:
+            try:
+                tr = json.loads(_html.unescape(sm.group(1)))
+                if isinstance(tr, dict) and isinstance(tr.get("placeholder"), str):
+                    search_placeholder = tr["placeholder"]
+            except ValueError:
+                pass
+
+        search_cancel = "Cancel"
+        cm = _re.search(r'<button\s+data-close-modal\b[^>]*>(.*?)</button>', h_txt, _re.S)
+        if cm:
+            search_cancel = _html.unescape(cm.group(1)).strip()
+
+        theme_label = "Select theme"
+        theme_options: dict[str, str] = {}
+        ts_m = _re.search(r"<starlight-theme-select>(.*?)</starlight-theme-select>", h_txt, _re.S)
+        if ts_m:
+            ts_inner = ts_m.group(1)
+            sr_m = _re.search(r'<span\s+class="sr-only[^"]*">(.*?)</span>', ts_inner, _re.S)
+            if sr_m:
+                theme_label = _html.unescape(sr_m.group(1)).strip()
+            for opt_m in _re.finditer(r'<option\s+value="([^"]+)"[^>]*>(.*?)</option>', ts_inner, _re.S):
+                theme_options[opt_m.group(1)] = _html.unescape(opt_m.group(2)).strip()
+
+        lang_label = "Select language"
+        ls_m = _re.search(r"<starlight-lang-select>(.*?)</starlight-lang-select>", h_txt, _re.S)
+        if ls_m:
+            sr_m = _re.search(r'<span\s+class="sr-only[^"]*">(.*?)</span>', ls_m.group(1), _re.S)
+            if sr_m:
+                lang_label = _html.unescape(sr_m.group(1)).strip()
+
+        locales_data[lang.code] = {
+            "titleHref": title_href,
+            "titleText": title_text,
+            "searchPlaceholder": search_placeholder,
+            "searchCancel": search_cancel,
+            "themeLabel": theme_label,
+            "themeOptions": theme_options,
+            "langLabel": lang_label,
+        }
+
+    # Rewrite <starlight-lang-select> options to use language codes ("en", "ru")
+    # and switch document.documentElement.lang in-place instead of navigating away.
+    def _rewrite_lang_select(match: _re.Match) -> str:
+        block = match.group(0)
+        options_html = "".join(
+            f'<option value="{_html.escape(l.code)}"'
+            f'{" selected" if l.code == default_lang else ""} class="astro-2z5xp7gb">'
+            f"{_html.escape(l.label)}</option>"
+            for l in config.languages
+        )
+        block = _re.sub(
+            r"(<select\b[^>]*>).*?(</select>)",
+            lambda m: f"{m.group(1)}{options_html}{m.group(2)}",
+            block,
+            flags=_re.S,
+        )
+        return block
+
+    header_html = _re.sub(
+        r"<starlight-lang-select>.*?</starlight-lang-select>",
+        _rewrite_lang_select,
+        header_html,
+        flags=_re.S,
+    )
+    header_html = _re.sub(
+        r"<script\b[^>]*>[^<]*customElements\.define\([`'\" ]starlight-lang-select[`'\" ][^<]*</script>",
+        (
+            "<script type=\"module\">"
+            "customElements.define('starlight-lang-select',class extends HTMLElement{"
+            "constructor(){super();const s=this.querySelector('select');"
+            "if(s){s.value=document.documentElement.lang||"
+            + json.dumps(default_lang)
+            + ";s.addEventListener('change',e=>{"
+            "if(e.currentTarget instanceof HTMLSelectElement){"
+            "document.documentElement.lang=e.currentTarget.value;"
+            "}});}}});"
+            "</script>"
+        ),
+        header_html,
+    )
+
+    theme_provider_script = (
+        "<script>\n"
+        "window.StarlightThemeProvider = (() => {\n"
+        "  const query = new URLSearchParams(location.search);\n"
+        "  const urlTheme = query.get('theme');\n"
+        "  const storedTheme =\n"
+        "    typeof localStorage !== 'undefined' && localStorage.getItem('starlight-theme');\n"
+        "  const systemTheme = window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';\n"
+        "  const resolvedStored = storedTheme === 'light' || storedTheme === 'dark' ? storedTheme : systemTheme;\n"
+        "  if ((urlTheme === 'light' || urlTheme === 'dark') && urlTheme !== resolvedStored) {\n"
+        "    try { localStorage.setItem('starlight-theme', urlTheme); } catch {}\n"
+        "  }\n"
+        "  const effectiveStored =\n"
+        "    typeof localStorage !== 'undefined' && localStorage.getItem('starlight-theme');\n"
+        "  const theme =\n"
+        "    effectiveStored === 'light' || effectiveStored === 'dark'\n"
+        "      ? effectiveStored\n"
+        "      : (urlTheme === 'light' || urlTheme === 'dark' ? urlTheme : systemTheme);\n"
+        "  document.documentElement.dataset.theme = theme === 'light' ? 'light' : 'dark';\n"
+        "  const lang = query.get('lang');\n"
+        "  if (lang === 'en' || lang === 'ru') document.documentElement.lang = lang;\n"
+        "  return {\n"
+        "    updatePickers(theme = effectiveStored || 'auto') {\n"
+        "      document.querySelectorAll('starlight-theme-select').forEach((picker) => {\n"
+        "        const select = picker.querySelector('select');\n"
+        "        if (select) select.value = theme;\n"
+        "        const tmpl = document.querySelector('#theme-icons');\n"
+        "        const newIcon = tmpl && tmpl.content.querySelector('.' + theme);\n"
+        "        if (newIcon) {\n"
+        "          const oldIcon = picker.querySelector('svg.label-icon');\n"
+        "          if (oldIcon) {\n"
+        "            oldIcon.replaceChildren(...newIcon.cloneNode(true).childNodes);\n"
+        "          }\n"
+        "        }\n"
+        "      });\n"
+        "    },\n"
+        "  };\n"
+        "})();\n"
+        "</script>"
+    )
+
+    locale_sync_script = (
+        "<script>\n"
+        "(() => {\n"
+        f"  const LOCALES = {json.dumps(locales_data, ensure_ascii=False)};\n"
+        f"  const DEFAULT_LANG = {json.dumps(default_lang)};\n"
+        "  function syncHeaderLocale() {\n"
+        "    const lang = document.documentElement.lang in LOCALES ? document.documentElement.lang : DEFAULT_LANG;\n"
+        "    const info = LOCALES[lang] || LOCALES[DEFAULT_LANG];\n"
+        "    if (!info) return;\n"
+        "    const header = document.querySelector('header.header');\n"
+        "    if (!header) return;\n"
+        "    const titleLink = header.querySelector('a.site-title');\n"
+        "    if (titleLink) {\n"
+        "      titleLink.setAttribute('href', info.titleHref);\n"
+        "      const span = titleLink.querySelector('span') || titleLink;\n"
+        "      span.textContent = info.titleText;\n"
+        "    }\n"
+        "    const search = header.querySelector('site-search');\n"
+        "    if (search) {\n"
+        "      search.setAttribute('data-translations', JSON.stringify({ placeholder: info.searchPlaceholder }));\n"
+        "      const openBtn = search.querySelector('button[data-open-modal]');\n"
+        "      if (openBtn) {\n"
+        "        openBtn.setAttribute('aria-label', info.searchPlaceholder);\n"
+        "        const labelSpan = openBtn.querySelector('span');\n"
+        "        if (labelSpan) labelSpan.textContent = info.searchPlaceholder;\n"
+        "      }\n"
+        "      const dialog = search.querySelector('dialog');\n"
+        "      if (dialog) dialog.setAttribute('aria-label', info.searchPlaceholder);\n"
+        "      const closeBtn = search.querySelector('button[data-close-modal]');\n"
+        "      if (closeBtn) closeBtn.textContent = info.searchCancel;\n"
+        "      const input = search.querySelector('input.pagefind-ui__search-input');\n"
+        "      if (input) input.setAttribute('placeholder', info.searchPlaceholder);\n"
+        "    }\n"
+        "    const themeSelect = header.querySelector('starlight-theme-select');\n"
+        "    if (themeSelect) {\n"
+        "      const sr = themeSelect.querySelector('.sr-only');\n"
+        "      if (sr) sr.textContent = info.themeLabel;\n"
+        "      themeSelect.querySelectorAll('option').forEach((opt) => {\n"
+        "        if (info.themeOptions && opt.value in info.themeOptions) {\n"
+        "          opt.textContent = info.themeOptions[opt.value];\n"
+        "        }\n"
+        "      });\n"
+        "    }\n"
+        "    const langSelect = header.querySelector('starlight-lang-select');\n"
+        "    if (langSelect) {\n"
+        "      const sr = langSelect.querySelector('.sr-only');\n"
+        "      if (sr) sr.textContent = info.langLabel;\n"
+        "      const sel = langSelect.querySelector('select');\n"
+        "      if (sel && sel.value !== lang) sel.value = lang;\n"
+        "    }\n"
+        "  }\n"
+        "  syncHeaderLocale();\n"
+        "  if (typeof MutationObserver !== 'undefined') {\n"
+        "    new MutationObserver(syncHeaderLocale).observe(document.documentElement, {\n"
+        "      attributes: true,\n"
+        "      attributeFilter: ['lang'],\n"
+        "    });\n"
+        "  }\n"
+        "})();\n"
+        "</script>"
+    )
+
+    pg_html = pg_html_path.read_text(encoding="utf-8")
+    # Ensure <html> carries the Starlight layout attributes so the header grid aligns identically.
+    html_class_m = _re.search(r'<html\b[^>]*\bclass="([^"]+)"', default_page)
+    html_class_attr = f' class="{html_class_m.group(1)}"' if html_class_m else ""
+    pg_html = _re.sub(
+        r"<html\b([^>]*)>",
+        lambda m: (
+            f"<html{m.group(1)} dir=\"ltr\" data-has-toc data-has-sidebar{html_class_attr}>"
+            if "data-has-sidebar" not in m.group(1)
+            else m.group(0)
+        ),
+        pg_html,
+        count=1,
+    )
+    # Replace the inline query theme/lang script with StarlightThemeProvider + head snippets.
+    injected_head = theme_provider_script + "\n" + "\n".join(head_snippets)
+    if "<script>" in pg_html and '<link rel="stylesheet" href="player.css">' in pg_html:
+        pg_html = _re.sub(
+            r"<script>.*?</script>\s*(?=<link rel=\"stylesheet\" href=\"player\.css\">)",
+            lambda _m: injected_head + "\n",
+            pg_html,
+            count=1,
+            flags=_re.S,
+        )
+    else:
+        pg_html = pg_html.replace(
+            '<link rel="stylesheet" href="player.css">',
+            injected_head + '\n<link rel="stylesheet" href="player.css">',
+            1,
+        )
+    # Inject the Starlight header right inside <body> before #playground-root.
+    pg_html = pg_html.replace(
+        "<body>",
+        "<body>\n  " + header_html + "\n  " + locale_sync_script,
+        1,
+    )
+    pg_html_path.write_text(pg_html, encoding="utf-8")
+    return True
+
+
 def run_npm_build(out_dir: Path) -> tuple[int, str]:
     """Run ``npm ci`` (when needed) + ``npm run build`` in out_dir.
 
@@ -677,6 +985,7 @@ def run_site_build(course_repo: Path, args) -> int:
             keep.unlink()
     except OSError:
         pass
+    inject_playground_site_header(out_resolved / "dist", config)
     # DIAG-3: inspect built output (dist when real, else project) for
     # forbidden client code; mocked builds still validated via project check
     # above, this covers real `npm run build` HTML.
