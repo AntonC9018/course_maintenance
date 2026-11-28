@@ -43,6 +43,32 @@ class TestDeriveDescription(unittest.TestCase):
         self.assertEqual(derive_description("Only", "# H\n```\nx\n```\n"),
                          "Only")
 
+    def test_skips_tables_but_keeps_pipe_prose(self):
+        body = ("Column A | Column B\n--- | ---:\n--- | two\n"
+                "| three | four |\n\nUse A | B in prose.\n"
+                "| This is also prose.")
+        self.assertEqual(derive_description("T", body),
+                         "T. Use A | B in prose. | This is also prose.")
+
+    def test_fence_closer_matches_character_length_and_has_no_suffix(self):
+        body = ("````python\n~~~\nStill code.\n```\nStill code.\n"
+                "```` trailing text\nStill code.\n"
+                "````<!-- trailing comment -->\nStill code.\n"
+                "`````  \t\nProse.")
+        self.assertEqual(derive_description("T", body), "T. Prose.")
+
+    def test_skips_indented_code_but_keeps_list_prose(self):
+        body = "    code\n\tcode\n  \tcode\n   - List prose."
+        self.assertEqual(derive_description("T", body), "T. List prose.")
+
+    def test_preserves_inline_code_while_cleaning_surrounding_markup(self):
+        body = ("<!-- hidden --><b>Use</b> **this**: "
+                "``<T>  a_b * ` [x](url) <!-- literal -->``.")
+        self.assertEqual(derive_description("T", body),
+                         "T. Use this: <T>  a_b * ` [x](url) <!-- literal -->.")
+        self.assertEqual(derive_description("T", "```a_b``` is code."),
+                         "T. a_b is code.")
+
 
 class TestGoogleSiteVerification(unittest.TestCase):
     def test_files(self):

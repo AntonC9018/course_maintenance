@@ -319,16 +319,17 @@ def _split_frontmatter(text: str):
     return True, fm_lines, rest_lines
 
 
+def _has_frontmatter_key(line: str, key: str) -> bool:
+    name, colon, value = line.partition(":")
+    return (bool(colon) and (not value or value[0] in " \t")
+            and name.rstrip(" \t") in (key, f"'{key}'", f'"{key}"'))
+
+
 def _upsert_frontmatter(fm_lines: list[str], key: str, value: str) -> list[str]:
     """Set ``key: value`` in frontmatter (top-level, replace if present)."""
     out = list(fm_lines)
     for i in range(1, len(out) - 1):
-        stripped = out[i].strip()
-        if stripped.startswith(f"{key}:"):
-            out[i] = f"{key}: {value}"
-            return out
-        # Do not touch nested keys (indented) -- only top-level.
-        if stripped.startswith(f"{key} :"):
+        if _has_frontmatter_key(out[i], key):
             out[i] = f"{key}: {value}"
             return out
     out.insert(len(out) - 1, f"{key}: {value}")
@@ -386,7 +387,8 @@ def augment_projection_files(files: dict[str, str], nav: list[dict],
             blob = github_blob_url(identity, repo_rel)
             fm_lines = _upsert_frontmatter(fm_lines, "editUrl", json.dumps(blob))
         # Search snippet: keep an authored description, else derive one.
-        if not any(l.startswith("description:") for l in fm_lines[1:-1]):
+        if not any(_has_frontmatter_key(line, "description")
+                   for line in fm_lines[1:-1]):
             description = derive_description(
                 title_by_slug.get(slug, ""), "\n".join(rest))
             fm_lines = _upsert_frontmatter(

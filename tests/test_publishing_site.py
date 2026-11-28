@@ -433,6 +433,19 @@ class TestLabSequence(unittest.TestCase):
         last = augmented["src/content/docs/en/dsa/labs/sorting.md"]
         self.assertIn("next: false", last)
 
+    def test_augment_preserves_authored_description_with_spacing(self):
+        from publishing.site import augment_projection_files
+        rel = "src/content/docs/en/common/intro.md"
+        for authored in ('description : "Handwritten"',
+                         'description   : "Handwritten"',
+                         '"description" : "Handwritten"'):
+            with self.subTest(authored=authored):
+                files = {rel: f"---\ntitle: Intro\n{authored}\n---\nBody.\n"}
+                augmented = augment_projection_files(
+                    files, self.nav, self.identity, self.root, self.config)
+                self.assertIn(f"\n{authored}\n", augmented[rel])
+                self.assertNotIn("\ndescription:", augmented[rel])
+
 
 class TestRedirectsLocalesBase(unittest.TestCase):
     def setUp(self):

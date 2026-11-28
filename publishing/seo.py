@@ -14,14 +14,18 @@ DESCRIPTION_MAX_CHARS = 160
 
 _GOOGLE_FILE = re.compile(r"google[0-9a-f]+\.html")
 
-_FENCE = re.compile(r"^\s*(```|~~~)")
-_COMMENT = re.compile(r"<!--.*?-->", re.S)
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_INDENTED_CODE = re.compile(r"^(?: {4}| {0,3}\t)")
+_CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)([^\r\n]*?)(?<!`)\1(?!`)")
+_COMMENT_OR_CODE = re.compile(rf"<!--.*?(?:-->|$)|{_CODE_SPAN.pattern}")
 _HTML_TAG = re.compile(r"<[^>]+>")
 _IMAGE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
 _LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 _LIST_MARKER = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 _EMPHASIS = re.compile(r"(\*\*|__|\*|_|`)")
-_SKIPPED_LINE = re.compile(r"^\s*(?:#|>|\||:::|\$\$|---|\*\*\*)")
+_SKIPPED_LINE = re.compile(r"^\s*(?:#{1,6}(?:\s|$)|>|:::|\$\$|(?:-{3,}|\*{3,})\s*$)")
+_PIPE = re.compile(r"\\.|(\|)")
+_TABLE_DELIMITER = re.compile(r":?-+:?")
 
 
 def robots_txt(site: str, base: str) -> str:
@@ -49,21 +53,96 @@ def verification_files(names: tuple[str, ...]) -> dict[str, str]:
     return {name: f"google-site-verification: {name}" for name in names}
 
 
+def _table_cells(line: str) -> list[str]:
+    line = line.strip()
+    pipes = [m.start() for m in _PIPE.finditer(line) if m[1]]
+    bounds = [-1, *pipes, len(line)]
+    if pipes and pipes[0] == 0:
+        bounds.pop(0)
+    if pipes and pipes[-1] == len(line) - 1:
+        bounds.pop()
+    return [line[start + 1:end].strip()
+            for start, end in zip(bounds, bounds[1:])]
+
+
+def _clean_prose(text: str) -> str:
+    # Keep code opaque through markup removal and whitespace normalization.
+    prefix = "\0"
+    while prefix in text:
+        prefix += "\0"
+    code: dict[str, str] = {}
+
+    def protect(match: re.Match[str]) -> str:
+        token = f"{prefix}{len(code)}{prefix}"
+        code[token] = match[2]
+        return token
+
+    text = _CODE_SPAN.sub(protect, text)
+    if _LINK.fullmatch(text) or _IMAGE.fullmatch(text):
+        return ""
+    text = _IMAGE.sub("", text)
+    text = _LINK.sub(r"\1", text)
+    text = _HTML_TAG.sub("", text)
+    text = " ".join(_EMPHASIS.sub("", text).split())
+    if code:
+        text = re.sub(rf"{prefix}\d+{prefix}", lambda m: code[m[0]], text)
+    return text
+
+
+def _lines_outside_code(body: str):
+    fence = ""
+    in_comment = False
+
+    def strip_comment(match: re.Match[str]) -> str:
+        nonlocal in_comment
+        if match[1]:
+            return match[0]
+        in_comment = not match[0].endswith("-->")
+        return ""
+
+    for line in body.splitlines():
+        if in_comment:
+            _, end, line = line.partition("-->")
+            in_comment = not end
+        marker = _FENCE.match(line)
+        if fence:
+            if (marker and marker[1][0] == fence[0]
+                    and len(marker[1]) >= len(fence)
+                    and not line[marker.end():].strip()):
+                fence = ""
+            yield ""
+            continue
+        if marker and (marker[1][0] == "~" or "`" not in line[marker.end():]):
+            fence = marker[1]
+            yield ""
+            continue
+        if _INDENTED_CODE.match(line):
+            yield ""
+            continue
+        yield _COMMENT_OR_CODE.sub(strip_comment, line)
+
+
 def _prose_lines(body: str):
-    in_fence = False
-    for line in _COMMENT.sub("", body).splitlines():
-        if _FENCE.match(line):
-            in_fence = not in_fence
+    in_table = False
+    lines = list(_lines_outside_code(body))
+    rows = iter(enumerate(lines))
+    for i, line in rows:
+        if not line.strip() or _SKIPPED_LINE.match(line):
+            in_table = False
             continue
-        if in_fence or not line.strip() or _SKIPPED_LINE.match(line):
+        if _LIST_MARKER.match(line):
+            in_table = False
+        elif in_table:
             continue
-        text = _LIST_MARKER.sub("", line).strip()
-        if _LINK.fullmatch(text) or _IMAGE.fullmatch(text):
-            continue
-        text = _IMAGE.sub("", text)
-        text = _LINK.sub(r"\1", text)
-        text = _HTML_TAG.sub("", text)
-        text = _EMPHASIS.sub("", text).strip()
+        elif i + 1 < len(lines) and any(m[1] for m in _PIPE.finditer(line)):
+            delimiter = lines[i + 1]
+            cells = _table_cells(delimiter)
+            if (cells and len(cells) == len(_table_cells(line))
+                    and all(_TABLE_DELIMITER.fullmatch(cell) for cell in cells)):
+                in_table = True
+                next(rows)  # The validated delimiter is part of the table.
+                continue
+        text = _clean_prose(_LIST_MARKER.sub("", line).strip())
         if text:
             yield text
 
@@ -89,6 +168,6 @@ def derive_description(title: str, body: str,
         length += len(line) + 1
         if length >= limit:
             break
-    prose = " ".join(" ".join(words).split())
+    prose = " ".join(words)
     text = f"{title}. {prose}" if title and prose else (prose or title)
     return _truncate(text, limit)
