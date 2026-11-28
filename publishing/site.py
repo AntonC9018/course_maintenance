@@ -53,6 +53,7 @@ import tempfile
 from pathlib import Path
 
 from .options import PLAYGROUND_REQUIRED_FILES
+from .seo import derive_description, robots_txt, verification_files
 from .site_assets import copy_site_assets, head_entries, head_js
 from .visualization_config import contained_path
 
@@ -318,16 +319,17 @@ def _split_frontmatter(text: str):
     return True, fm_lines, rest_lines
 
 
+def _has_frontmatter_key(line: str, key: str) -> bool:
+    name, colon, value = line.partition(":")
+    return (bool(colon) and (not value or value[0] in " \t")
+            and name.rstrip(" \t") in (key, f"'{key}'", f'"{key}"'))
+
+
 def _upsert_frontmatter(fm_lines: list[str], key: str, value: str) -> list[str]:
     """Set ``key: value`` in frontmatter (top-level, replace if present)."""
     out = list(fm_lines)
     for i in range(1, len(out) - 1):
-        stripped = out[i].strip()
-        if stripped.startswith(f"{key}:"):
-            out[i] = f"{key}: {value}"
-            return out
-        # Do not touch nested keys (indented) -- only top-level.
-        if stripped.startswith(f"{key} :"):
+        if _has_frontmatter_key(out[i], key):
             out[i] = f"{key}: {value}"
             return out
     out.insert(len(out) - 1, f"{key}: {value}")
@@ -384,6 +386,14 @@ def augment_projection_files(files: dict[str, str], nav: list[dict],
         if repo_rel:
             blob = github_blob_url(identity, repo_rel)
             fm_lines = _upsert_frontmatter(fm_lines, "editUrl", json.dumps(blob))
+        # Search snippet: keep an authored description, else derive one.
+        if not any(_has_frontmatter_key(line, "description")
+                   for line in fm_lines[1:-1]):
+            description = derive_description(
+                title_by_slug.get(slug, ""), "\n".join(rest))
+            fm_lines = _upsert_frontmatter(
+                fm_lines, "description",
+                json.dumps(description, ensure_ascii=False))
         # SITE-11: explicit lab pagination; non-lab untouched.
         if is_lab_slug(slug, config) and slug in pag:
             prev_slug = pag[slug]["prev"]
@@ -480,6 +490,12 @@ def write_site_project(out_dir: Path, files: dict[str, str], copy_list,
     public = out_dir / "public"
     # Static files every site ships: .nojekyll and the favicon Starlight links.
     shutil.copytree(renderer_dir() / "public", public, dirs_exist_ok=True)
+    (public / "robots.txt").write_text(
+        robots_txt(astro_site(identity), astro_base(identity)),
+        encoding="utf-8")
+    for name, content in verification_files(
+            config.google_site_verification).items():
+        (public / name).write_text(content, encoding="utf-8")
     copy_site_assets(config.site_assets, config.course_repo, public)
     pg = getattr(config, "playground", None)
     if pg is not None:
