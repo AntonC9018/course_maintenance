@@ -1,8 +1,9 @@
 """Search-engine metadata for the published site.
 
 Pure helpers: ``robots_txt`` renders the crawler policy that points at the
-Starlight sitemap, and ``derive_description`` turns a lesson body into the
-``<meta name="description">`` text Starlight emits from frontmatter.
+Starlight sitemap, ``derive_description`` turns a lesson body into the
+``<meta name="description">`` text Starlight emits from frontmatter, and
+``verification_files`` renders Google Search Console ownership files.
 """
 
 from __future__ import annotations
@@ -10,6 +11,8 @@ from __future__ import annotations
 import re
 
 DESCRIPTION_MAX_CHARS = 160
+
+_GOOGLE_FILE = re.compile(r"google[0-9a-f]+\.html")
 
 _FENCE = re.compile(r"^\s*(```|~~~)")
 _COMMENT = re.compile(r"<!--.*?-->", re.S)
@@ -26,6 +29,24 @@ def robots_txt(site: str, base: str) -> str:
     root = site.rstrip("/") + "/" + base.strip("/")
     sitemap = root.rstrip("/") + "/sitemap-index.xml"
     return f"User-agent: *\nAllow: /\n\nSitemap: {sitemap}\n"
+
+
+def parse_google_site_verification(raw: object) -> tuple[str, ...]:
+    """Validate ``google_site_verification``: Search Console file names."""
+    if raw is None:
+        return ()
+    if (not isinstance(raw, list)
+            or not all(isinstance(v, str) and _GOOGLE_FILE.fullmatch(v)
+                       for v in raw)):
+        raise ValueError(
+            "google_site_verification must be a list of Search Console "
+            "file names like 'google0123abcd.html'")
+    return tuple(raw)
+
+
+def verification_files(names: tuple[str, ...]) -> dict[str, str]:
+    """Map each Search Console file name to the content Google expects."""
+    return {name: f"google-site-verification: {name}" for name in names}
 
 
 def _prose_lines(body: str):

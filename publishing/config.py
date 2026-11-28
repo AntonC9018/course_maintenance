@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .visualization_config import VisualizationOptions, parse_visualizations
+from .seo import parse_google_site_verification
 from .site_assets import SiteAssets, parse_site_assets
 from .options import (
     CiOptions,
@@ -39,7 +40,7 @@ ALLOWED_TOP_FIELDS = frozenset({
     "version", "default_language", "languages", "exclude",
     "route_sections", "site_title", "root_lesson", "peer_repositories",
 })
-OPTIONAL_TOP_FIELDS = frozenset({"ci", "deployment", "smoke", "navigation", "slug_overrides", "backlink_labels", "maintenance", "visualizations", "site_assets", "playground"})
+OPTIONAL_TOP_FIELDS = frozenset({"ci", "deployment", "smoke", "navigation", "slug_overrides", "backlink_labels", "maintenance", "visualizations", "site_assets", "playground", "google_site_verification"})
 ALLOWED_LANGUAGE_FIELDS = frozenset({"code", "root", "label"})
 ALLOWED_ROUTE_FIELDS = frozenset({"source", "destination"})
 
@@ -188,6 +189,7 @@ class PublishingConfig:
     visualizations: VisualizationOptions | None = None
     site_assets: SiteAssets = field(default_factory=SiteAssets)
     playground: PlaygroundOptions | None = None
+    google_site_verification: tuple[str, ...] = ()
 
     def roots(self) -> dict[str, str]:
         return {l.code: l.root for l in self.languages}
@@ -454,6 +456,8 @@ def load_config(course_repo: Path | str) -> PublishingConfig:
         visualizations = parse_visualizations(raw.get("visualizations"), repo)
         site_assets = parse_site_assets(raw.get("site_assets"), repo)
         playground = parse_playground(raw.get("playground"), repo, codes)
+        google_site_verification = parse_google_site_verification(
+            raw.get("google_site_verification"))
     except ValueError as exc:
         raise _fail(str(exc), path=cfg_path) from exc
 
@@ -478,4 +482,5 @@ def load_config(course_repo: Path | str) -> PublishingConfig:
         visualizations=visualizations,
         site_assets=site_assets,
         playground=playground,
+        google_site_verification=google_site_verification,
     )

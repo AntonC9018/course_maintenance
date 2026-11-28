@@ -2,7 +2,9 @@
 
 import unittest
 
-from publishing.seo import derive_description, robots_txt
+from publishing.seo import (
+    derive_description, parse_google_site_verification, robots_txt,
+    verification_files)
 
 
 class TestRobotsTxt(unittest.TestCase):
@@ -40,6 +42,21 @@ class TestDeriveDescription(unittest.TestCase):
     def test_title_fallback(self):
         self.assertEqual(derive_description("Only", "# H\n```\nx\n```\n"),
                          "Only")
+
+
+class TestGoogleSiteVerification(unittest.TestCase):
+    def test_files(self):
+        names = parse_google_site_verification(["google0a1b.html"])
+        self.assertEqual(verification_files(names), {
+            "google0a1b.html": "google-site-verification: google0a1b.html"})
+
+    def test_absent(self):
+        self.assertEqual(parse_google_site_verification(None), ())
+
+    def test_rejects_paths(self):
+        for bad in ("../x.html", ["../google1.html"], ["index.html"]):
+            with self.assertRaises(ValueError):
+                parse_google_site_verification(bad)
 
 
 if __name__ == "__main__":

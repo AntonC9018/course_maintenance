@@ -106,6 +106,18 @@ configured language; English/Russian defaults remain.
 Paths are repository-relative and must exist. Files are copied below `site-assets/` keeping their
 paths; scripts load with `defer`, styles as stylesheets, in the listed order.
 
+## Search engines
+
+Every site ships `robots.txt` pointing at its sitemap, and each lesson gets a meta description
+from its first prose unless its frontmatter sets `description`.
+
+`google_site_verification` lists Google Search Console HTML verification file names.
+Each is published at the site root with the content Google expects:
+
+```json
+"google_site_verification": ["google0123456789abcdef.html"]
+```
+
 ## Smoke probes
 
 ```json

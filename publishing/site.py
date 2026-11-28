@@ -53,7 +53,7 @@ import tempfile
 from pathlib import Path
 
 from .options import PLAYGROUND_REQUIRED_FILES
-from .seo import derive_description, robots_txt
+from .seo import derive_description, robots_txt, verification_files
 from .site_assets import copy_site_assets, head_entries, head_js
 from .visualization_config import contained_path
 
@@ -491,6 +491,9 @@ def write_site_project(out_dir: Path, files: dict[str, str], copy_list,
     (public / "robots.txt").write_text(
         robots_txt(astro_site(identity), astro_base(identity)),
         encoding="utf-8")
+    for name, content in verification_files(
+            config.google_site_verification).items():
+        (public / name).write_text(content, encoding="utf-8")
     copy_site_assets(config.site_assets, config.course_repo, public)
     pg = getattr(config, "playground", None)
     if pg is not None:
