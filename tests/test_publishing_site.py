@@ -425,6 +425,7 @@ class TestLabSequence(unittest.TestCase):
         self.assertNotIn("\nprev:", augmented[nonlab])
         self.assertNotIn("\nnext:", augmented[nonlab])
         self.assertIn("editUrl:", augmented[nonlab])
+        self.assertIn("\ndescription: ", augmented[lab_rel])
         # First lab prev false, last lab next false.
         first = augmented[
             "src/content/docs/en/common/labs/computer-architecture.md"]
