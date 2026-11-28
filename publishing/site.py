@@ -478,8 +478,8 @@ def write_site_project(out_dir: Path, files: dict[str, str], copy_list,
                        ensure_ascii=False, indent=2, sort_keys=True) + "\n",
             encoding="utf-8")
     public = out_dir / "public"
-    public.mkdir(parents=True, exist_ok=True)
-    (public / ".nojekyll").write_bytes(b"")
+    # Static files every site ships: .nojekyll and the favicon Starlight links.
+    shutil.copytree(renderer_dir() / "public", public, dirs_exist_ok=True)
     copy_site_assets(config.site_assets, config.course_repo, public)
     pg = getattr(config, "playground", None)
     if pg is not None:

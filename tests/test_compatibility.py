@@ -1118,7 +1118,7 @@ class TestBuiltOutputInspection(unittest.TestCase):
         for rel in ("nav.json", "site-nav.json", "astro.config.mjs",
                     "package.json", "src/content.config.ts",
                     "src/content/i18n/en.json", "src/content/i18n/ru.json",
-                    "public/.nojekyll"):
+                    "public/.nojekyll", "public/favicon.svg"):
             self.assertTrue((self.out / rel).is_file(), f"missing {rel}")
         nav = json.loads((self.out / "site-nav.json").read_text(
             encoding="utf-8"))
