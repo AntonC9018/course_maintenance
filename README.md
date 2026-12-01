@@ -1,40 +1,28 @@
 # course_maintenance
 
-Shared maintenance, publishing, CI, and deployment checks for course
-repositories. Python tooling uses only the standard library. Source
-formatting remains in `maintenance/`; publishing and deployment modules
-live in `publishing/`. `maintain.py` and `publish.py` are thin dispatchers.
+Shared Python tooling for maintaining course repositories and validating and publishing their
+course sites. It uses the standard library; site builds use the pinned renderer toolchain.
+
+## Common commands
+
+Preview maintenance before applying it:
 
 ```sh
 python3 maintain.py --check <paths>
-python3 publish.py metadata generate --course-repo <repo>
-python3 publish.py publishing check --course-repo <repo>
-python3 publish.py projection build --course-repo <repo> --out <outside-dir>
-python3 publish.py site build --course-repo <repo> --out <outside-dir>
+python3 maintain.py <paths>
+```
+
+Run the full CI validation and site build for a course, or run this repository's unit tests:
+
+```sh
 python3 publish.py ci --course-repo <repo> --out <outside-dir>
-python3 publish.py smoke check --course-repo <repo>
-python3 publish.py pages verify --course-repo <repo> --strict
-python3 publish.py toolchain show
-python3 publish.py visualizations generate --course-repo <repo>
-python3 publish.py visualizations check --course-repo <repo>
 python3 -m unittest discover -s tests
 ```
 
-Course-specific policy lives in each course's `course-publishing.json`.
-See `docs/course-configuration.md` for CI scope, optional tooling tests,
-navigation, deployment, and smoke probes. `docs/ci-caller-contract.md`
-and `docs/ci-caller-workflow.yml` describe the pinned integration.
+## Development notes
 
-The composite action `.github/actions/course-ci` owns dependency setup,
-cache keys, PR readiness, and validation/build orchestration. Course
-workflows call it from their committed submodule checkout and keep only
-GitHub triggers, permissions, artifact upload, and deployment.
-
-Maintenance preserves the fixed order rename → convert → headings →
-links. Preview before applying; follow `AGENTS.md`. Tests use isolated
-temporary course fixtures and do not mutate real course sources.
-
-The optional [visualization integration](docs/visualizations.md) traces
-tagged C++ examples with the course's own pinned toolchain. CI enters that
-toolchain through Nix and caches traces by content, so only changed
-examples are traced again.
+Follow the maintenance workflow and formatting rules in [AGENTS.md](AGENTS.md). Course-specific
+publishing settings and the local CI integration are described in
+[the course configuration guide](docs/course-configuration.md) and
+[the caller contract](docs/ci-caller-contract.md). For visualization tags and trace generation,
+see [the visualization guide](docs/visualizations.md).
