@@ -8,7 +8,7 @@ import unittest
 
 from publishing.site_assets import head_entries, parse_site_assets
 from publishing.visualization_site import (
-    broken_site_links, heading_anchors, link_body, player, with_players, with_site_links,
+    broken_site_links, decoy_body, heading_anchors, link_body, player, with_players, with_site_links,
 )
 from tests.helpers import run_publish, write
 from tests.test_publishing_projection import (
@@ -70,6 +70,13 @@ class LinkTest(unittest.TestCase):
                       with_site_links(lesson(marker=layout), 'en', PAGE, labels))
         self.assertIn('[▶ Пошаговое', with_site_links(lesson(marker=layout), 'ru', PAGE, labels))
         self.assertIn('[▶ Step through', with_site_links(lesson(), 'en', PAGE, labels))
+        decoy = '<!-- <visualization decoy> -->\n<!-- </visualization> -->'
+        en_decoy = with_site_links(lesson(marker=decoy), 'en', PAGE)
+        self.assertIn(decoy_body('en'), en_decoy)
+        self.assertNotIn('http', en_decoy)
+        ru_decoy = with_site_links(lesson(marker=decoy), 'ru', PAGE)
+        self.assertIn(decoy_body('ru'), ru_decoy)
+        self.assertNotIn('http', ru_decoy)
 
     def test_labels_are_validated(self):
         from publishing.visualization_config import parse_visualizations

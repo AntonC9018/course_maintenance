@@ -18,6 +18,10 @@ LINK_LABELS = {
     'en': '▶ Step through this example on the course site',
     'ru': '▶ Пошаговое выполнение на сайте курса',
 }
+DECOY_BODIES = {
+    'en': 'This example does not compile, so there is no execution trace.',
+    'ru': 'Этот пример не компилируется, поэтому трассировки выполнения нет.',
+}
 _HEADING = re.compile(r'^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$')
 _FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})')
 
@@ -110,16 +114,23 @@ def link_body(language: str, page_url: str, anchor: str | None, label: str | Non
     return f'\n\n[{label}]({target})\n\n'
 
 
+def decoy_body(language: str) -> str:
+    return f'\n\n{DECOY_BODIES.get(language, DECOY_BODIES["en"])}\n\n'
+
+
 def with_site_links(text: str, language: str, page_url: str, labels=None) -> str:
-    """Rewrite every tag body to its link; the rest of the text is untouched.
+    """Rewrite every tag body to its link (or decoy notice); the rest of the text is untouched.
 
     ``labels`` maps a template override to per-language link labels.
     """
     anchors = heading_anchors(text)
     for tag in reversed(scan_document(text).tags):
-        anchor = next((slug for offset, slug in reversed(anchors) if offset < tag.start), None)
-        label = link_label(language, tag.template, labels)
-        body = link_body(language, page_url, anchor, label)
+        if 'decoy' in tag.flags:
+            body = decoy_body(language)
+        else:
+            anchor = next((slug for offset, slug in reversed(anchors) if offset < tag.start), None)
+            label = link_label(language, tag.template, labels)
+            body = link_body(language, page_url, anchor, label)
         text = text[:tag.body_start] + body + text[tag.body_end:]
     return text
 
@@ -163,6 +174,8 @@ def broken_site_links(repo, config, pages_url: str, dist) -> list[str]:
     for path in markdown_files(repo, config.visualizations):
         text = path.read_text(encoding='utf-8')
         for tag in scan_document(text).tags:
+            if 'decoy' in tag.flags:
+                continue
             found = link.search(text, tag.body_start, tag.body_end)
             if found is None:
                 continue  # publishing check reports missing links
