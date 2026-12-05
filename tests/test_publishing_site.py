@@ -1198,9 +1198,9 @@ class TestPlaygroundIntegration(unittest.TestCase):
         (dist / "playground" / "index.html").write_text(
             '<!doctype html>\n<html lang="en" data-theme="dark">\n'
             '<script>\nconst query = new URLSearchParams(location.search);\n</script>\n'
-            '<link rel="stylesheet" href="player.css">\n'
-            '<link rel="stylesheet" href="playground.css">\n'
-            '<script defer src="playground.js"></script>\n'
+            '<link rel="stylesheet" href="player.css?v=12345678">\n'
+            '<link rel="stylesheet" href="playground.css?v=abcdef01">\n'
+            '<script defer src="playground.js?v=89abcdef"></script>\n'
             '<body>\n  <div id="playground-root" class="pg-shell"></div>\n</body>\n</html>\n',
             encoding="utf-8",
         )
@@ -1209,6 +1209,7 @@ class TestPlaygroundIntegration(unittest.TestCase):
         pg_html = (dist / "playground" / "index.html").read_text(encoding="utf-8")
         self.assertIn('<header class="header astro-yntsjkba">', pg_html)
         self.assertIn('/_astro/common.456.css', pg_html)
+        self.assertIn('<link rel="stylesheet" href="player.css?v=12345678">', pg_html)
         self.assertIn('/_astro/Search.abc.js', pg_html)
         self.assertIn('<template id="theme-icons">', pg_html)
         self.assertNotIn('cv-rainbow-header', pg_html)

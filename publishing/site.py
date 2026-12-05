@@ -814,19 +814,21 @@ def inject_playground_site_header(dist_dir: Path, config) -> bool:
     )
     # Replace the inline query theme/lang script with StarlightThemeProvider + head snippets.
     injected_head = theme_provider_script + "\n" + "\n".join(head_snippets)
-    if "<script>" in pg_html and '<link rel="stylesheet" href="player.css">' in pg_html:
+    player_css_link = r'<link\s+rel="stylesheet"\s+href="(?:\./)?player\.css(?:\?[^"]*)?"\s*/?>'
+    if "<script>" in pg_html and _re.search(player_css_link, pg_html):
         pg_html = _re.sub(
-            r"<script>.*?</script>\s*(?=<link rel=\"stylesheet\" href=\"player\.css\">)",
+            rf"<script>.*?</script>\s*(?={player_css_link})",
             lambda _m: injected_head + "\n",
             pg_html,
             count=1,
             flags=_re.S,
         )
     else:
-        pg_html = pg_html.replace(
-            '<link rel="stylesheet" href="player.css">',
-            injected_head + '\n<link rel="stylesheet" href="player.css">',
-            1,
+        pg_html = _re.sub(
+            player_css_link,
+            lambda m: injected_head + "\n" + m.group(0),
+            pg_html,
+            count=1,
         )
     # Inject the Starlight header right inside <body> before #playground-root.
     pg_html = pg_html.replace(
