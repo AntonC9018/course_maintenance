@@ -145,16 +145,16 @@ class SiteAssetsTest(unittest.TestCase):
                 {'tag': 'link', 'attrs': {'rel': 'stylesheet', 'href': '/r/site-assets/p/player.css'}},
                 {'tag': 'script', 'attrs': {'src': '/r/site-assets/p/player.js', 'defer': True}},
             ])
-            css_hash = hashlib.sha256((root / 'a.css').read_bytes()).hexdigest()[:8]
-            js_hash = hashlib.sha256((root / 'a.js').read_bytes()).hexdigest()[:8]
+            css_hash = hashlib.sha256((root / 'p/player.css').read_bytes()).hexdigest()[:8]
+            js_hash = hashlib.sha256((root / 'p/player.js').read_bytes()).hexdigest()[:8]
             busted = head_entries(assets, '/r/', root)
-            self.assertEqual(busted[0]['attrs']['href'], f'/r/site-assets/a.css?v={css_hash}')
-            self.assertEqual(busted[1]['attrs']['src'], f'/r/site-assets/a.js?v={js_hash}')
+            self.assertEqual(busted[0]['attrs']['href'], f'/r/site-assets/p/player.css?v={css_hash}')
+            self.assertEqual(busted[1]['attrs']['src'], f'/r/site-assets/p/player.js?v={js_hash}')
             self.assertEqual(head_entries(assets, '/r/', root), busted)
-            write(root / 'a.js', 'console.log(2);\n')
-            js_hash2 = hashlib.sha256((root / 'a.js').read_bytes()).hexdigest()[:8]
+            write(root / 'p/player.js', 'console.log(2);\n')
+            js_hash2 = hashlib.sha256((root / 'p/player.js').read_bytes()).hexdigest()[:8]
             busted2 = head_entries(assets, '/r/', root)
-            self.assertEqual(busted2[1]['attrs']['src'], f'/r/site-assets/a.js?v={js_hash2}')
+            self.assertEqual(busted2[1]['attrs']['src'], f'/r/site-assets/p/player.js?v={js_hash2}')
             self.assertNotEqual(busted[1]['attrs']['src'], busted2[1]['attrs']['src'])
             for raw in ({'scripts': ['p/player.css']}, {'scripts': ['missing.js']},
                         {'scripts': ['../x.js']}, {'fonts': []}, {'scripts': 'p/player.js'}):
