@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import json
 from pathlib import Path
 
@@ -45,18 +46,26 @@ def public_path(path: str) -> str:
     return f'{PUBLIC_DIR}/{path}'
 
 
-def head_entries(assets: SiteAssets, base: str) -> list[dict]:
+def asset_url(path: str, base: str, repo: Path | None = None) -> str:
+    """Public URL for a site asset, with a short content hash when `repo` is given."""
+    url = base.rstrip('/') + '/' + public_path(path)
+    if repo is None:
+        return url
+    digest = hashlib.sha256(contained_path(repo, path).read_bytes()).hexdigest()[:8]
+    return f'{url}?v={digest}'
+
+
+def head_entries(assets: SiteAssets, base: str, repo: Path | None = None) -> list[dict]:
     """Starlight `head` entries, in configuration order."""
-    prefix = base.rstrip('/') + '/'
-    entries = [{'tag': 'link', 'attrs': {'rel': 'stylesheet', 'href': prefix + public_path(p)}}
+    entries = [{'tag': 'link', 'attrs': {'rel': 'stylesheet', 'href': asset_url(p, base, repo)}}
                for p in assets.styles]
-    entries += [{'tag': 'script', 'attrs': {'src': prefix + public_path(p), 'defer': True}}
+    entries += [{'tag': 'script', 'attrs': {'src': asset_url(p, base, repo), 'defer': True}}
                 for p in assets.scripts]
     return entries
 
 
-def head_js(assets: SiteAssets, base: str) -> str:
-    return json.dumps(head_entries(assets, base), ensure_ascii=False)
+def head_js(assets: SiteAssets, base: str, repo: Path | None = None) -> str:
+    return json.dumps(head_entries(assets, base, repo), ensure_ascii=False)
 
 
 def copy_site_assets(assets: SiteAssets, repo: Path, public: Path) -> None:

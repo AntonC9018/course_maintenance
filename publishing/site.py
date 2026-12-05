@@ -245,11 +245,11 @@ def generate_astro_config(config, identity, starlight_sidebar,
         for k, v in sorted(redirects.items()))
     pg = getattr(config, "playground", None)
     if pg is None:
-        head_rendered = head_js(config.site_assets, base)
+        head_rendered = head_js(config.site_assets, base, config.course_repo)
     else:
         pg_url = base_prefix + "/" + pg.route.strip("/") + "/"
         entries = [
-            *head_entries(config.site_assets, base),
+            *head_entries(config.site_assets, base, config.course_repo),
             {"tag": "meta", "attrs": {"name": "cv-playground-url", "content": pg_url}},
         ]
         head_rendered = json.dumps(entries, ensure_ascii=False)

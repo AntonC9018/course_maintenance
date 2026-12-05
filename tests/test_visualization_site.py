@@ -77,6 +77,12 @@ class LinkTest(unittest.TestCase):
         ru_decoy = with_site_links(lesson(marker=decoy), 'ru', PAGE)
         self.assertIn(decoy_body('ru'), ru_decoy)
         self.assertNotIn('http', ru_decoy)
+        unsup = '<!-- <visualization decoy unsupported> -->\n<!-- </visualization> -->'
+        en_unsup = with_site_links(lesson(marker=unsup), 'en', PAGE)
+        self.assertIn(decoy_body('en', unsupported=True), en_unsup)
+        self.assertNotIn('does not compile', en_unsup)
+        ru_unsup = with_site_links(lesson(marker=unsup), 'ru', PAGE)
+        self.assertIn(decoy_body('ru', unsupported=True), ru_unsup)
 
     def test_labels_are_validated(self):
         from publishing.visualization_config import parse_visualizations
