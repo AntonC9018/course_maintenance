@@ -45,7 +45,9 @@ No Mermaid client JS is shipped and no SVGs are committed (DIAG-3).
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -502,9 +504,21 @@ def write_site_project(out_dir: Path, files: dict[str, str], copy_list,
         pg_src = contained_path(config.course_repo, pg.source)
         pg_dest = public / Path(*pg.route.strip("/").split("/"))
         pg_dest.mkdir(parents=True, exist_ok=True)
+        pg_hashes = {
+            name: hashlib.sha256((pg_src / name).read_bytes()).hexdigest()[:8]
+            for name in ("player.css", "playground.css", "playground.js")
+            if (pg_src / name).is_file()
+        }
         for name in PLAYGROUND_REQUIRED_FILES:
-            dest_name = "index.html" if name == "playground.html" else name
-            (pg_dest / dest_name).write_bytes((pg_src / name).read_bytes())
+            raw_bytes = (pg_src / name).read_bytes()
+            if name == "playground.html":
+                html_text = raw_bytes.decode("utf-8")
+                for asset_name, digest in pg_hashes.items():
+                    pattern = r'(href|src)=(["\'])(\./)?' + re.escape(asset_name) + r'(\?[^"\']*)?\2'
+                    html_text = re.sub(pattern, r'\1=\2\3' + asset_name + f'?v={digest}\2', html_text)
+                (pg_dest / "index.html").write_text(html_text, encoding="utf-8")
+            else:
+                (pg_dest / name).write_bytes(raw_bytes)
         wasm = pg_src / "clang-trace-frontend.wasm"
         if wasm.is_file():
             (pg_dest / "clang-trace-frontend.wasm").write_bytes(
