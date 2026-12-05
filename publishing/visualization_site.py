@@ -22,6 +22,10 @@ DECOY_BODIES = {
     'en': 'This example does not compile, so there is no execution trace.',
     'ru': 'Этот пример не компилируется, поэтому трассировки выполнения нет.',
 }
+UNSUPPORTED_DECOY_BODIES = {
+    'en': 'This example is not supported by the execution tracer, so there is no execution trace.',
+    'ru': 'Этот пример не поддерживается трассировщиком, поэтому трассировки выполнения нет.',
+}
 _HEADING = re.compile(r'^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$')
 _FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})')
 
@@ -114,8 +118,9 @@ def link_body(language: str, page_url: str, anchor: str | None, label: str | Non
     return f'\n\n[{label}]({target})\n\n'
 
 
-def decoy_body(language: str) -> str:
-    return f'\n\n{DECOY_BODIES.get(language, DECOY_BODIES["en"])}\n\n'
+def decoy_body(language: str, *, unsupported: bool = False) -> str:
+    table = UNSUPPORTED_DECOY_BODIES if unsupported else DECOY_BODIES
+    return f'\n\n{table.get(language, table["en"])}\n\n'
 
 
 def with_site_links(text: str, language: str, page_url: str, labels=None) -> str:
@@ -126,7 +131,7 @@ def with_site_links(text: str, language: str, page_url: str, labels=None) -> str
     anchors = heading_anchors(text)
     for tag in reversed(scan_document(text).tags):
         if 'decoy' in tag.flags:
-            body = decoy_body(language)
+            body = decoy_body(language, unsupported='unsupported' in tag.flags)
         else:
             anchor = next((slug for offset, slug in reversed(anchors) if offset < tag.start), None)
             label = link_label(language, tag.template, labels)

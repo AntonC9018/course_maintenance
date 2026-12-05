@@ -45,7 +45,9 @@ No Mermaid client JS is shipped and no SVGs are committed (DIAG-3).
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -245,11 +247,11 @@ def generate_astro_config(config, identity, starlight_sidebar,
         for k, v in sorted(redirects.items()))
     pg = getattr(config, "playground", None)
     if pg is None:
-        head_rendered = head_js(config.site_assets, base)
+        head_rendered = head_js(config.site_assets, base, config.course_repo)
     else:
         pg_url = base_prefix + "/" + pg.route.strip("/") + "/"
         entries = [
-            *head_entries(config.site_assets, base),
+            *head_entries(config.site_assets, base, config.course_repo),
             {"tag": "meta", "attrs": {"name": "cv-playground-url", "content": pg_url}},
         ]
         head_rendered = json.dumps(entries, ensure_ascii=False)
@@ -502,9 +504,21 @@ def write_site_project(out_dir: Path, files: dict[str, str], copy_list,
         pg_src = contained_path(config.course_repo, pg.source)
         pg_dest = public / Path(*pg.route.strip("/").split("/"))
         pg_dest.mkdir(parents=True, exist_ok=True)
+        pg_hashes = {
+            name: hashlib.sha256((pg_src / name).read_bytes()).hexdigest()[:8]
+            for name in ("player.css", "playground.css", "playground.js")
+            if (pg_src / name).is_file()
+        }
         for name in PLAYGROUND_REQUIRED_FILES:
-            dest_name = "index.html" if name == "playground.html" else name
-            (pg_dest / dest_name).write_bytes((pg_src / name).read_bytes())
+            raw_bytes = (pg_src / name).read_bytes()
+            if name == "playground.html":
+                html_text = raw_bytes.decode("utf-8")
+                for asset_name, digest in pg_hashes.items():
+                    pattern = r'(href|src)=(["\'])(\./)?' + re.escape(asset_name) + r'(\?[^"\']*)?\2'
+                    html_text = re.sub(pattern, r'\1=\2\3' + asset_name + f'?v={digest}\2', html_text)
+                (pg_dest / "index.html").write_text(html_text, encoding="utf-8")
+            else:
+                (pg_dest / name).write_bytes(raw_bytes)
         wasm = pg_src / "clang-trace-frontend.wasm"
         if wasm.is_file():
             (pg_dest / "clang-trace-frontend.wasm").write_bytes(
@@ -800,19 +814,21 @@ def inject_playground_site_header(dist_dir: Path, config) -> bool:
     )
     # Replace the inline query theme/lang script with StarlightThemeProvider + head snippets.
     injected_head = theme_provider_script + "\n" + "\n".join(head_snippets)
-    if "<script>" in pg_html and '<link rel="stylesheet" href="player.css">' in pg_html:
+    player_css_link = r'<link\s+rel="stylesheet"\s+href="(?:\./)?player\.css(?:\?[^"]*)?"\s*/?>'
+    if "<script>" in pg_html and _re.search(player_css_link, pg_html):
         pg_html = _re.sub(
-            r"<script>.*?</script>\s*(?=<link rel=\"stylesheet\" href=\"player\.css\">)",
+            rf"<script>.*?</script>\s*(?={player_css_link})",
             lambda _m: injected_head + "\n",
             pg_html,
             count=1,
             flags=_re.S,
         )
     else:
-        pg_html = pg_html.replace(
-            '<link rel="stylesheet" href="player.css">',
-            injected_head + '\n<link rel="stylesheet" href="player.css">',
-            1,
+        pg_html = _re.sub(
+            player_css_link,
+            lambda m: injected_head + "\n" + m.group(0),
+            pg_html,
+            count=1,
         )
     # Inject the Starlight header right inside <body> before #playground-root.
     pg_html = pg_html.replace(

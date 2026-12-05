@@ -1037,7 +1037,7 @@ class TestPlaygroundIntegration(unittest.TestCase):
         self.root = Path(self.tmp.name) / "course"
         self.out = Path(self.tmp.name) / "site-out"
         pg_files = {
-            "visualizations/player/playground.html": "<!doctype html><html></html>\n",
+            "visualizations/player/playground.html": '<!doctype html><html><head><link rel="stylesheet" href="player.css"><link rel="stylesheet" href="playground.css"><script defer src="playground.js"></script></head><body></body></html>\n',
             "visualizations/player/playground.css": "body {}\n",
             "visualizations/player/playground.js": "console.log('pg');\n",
             "visualizations/player/clang-worker.js": "console.log('w');\n",
@@ -1056,6 +1056,25 @@ class TestPlaygroundIntegration(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_generate_astro_config_cache_busts_site_assets(self):
+        import hashlib
+        from publishing.config import load_config
+        from publishing.site import generate_astro_config
+        (self.root / "visualizations/player/player.js").write_text("console.log('p');\n", encoding="utf-8")
+        cfg_path = self.root / "course-publishing.json"
+        cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg_data["site_assets"] = {
+            "scripts": ["visualizations/player/player.js"],
+            "styles": ["visualizations/player/player.css"],
+        }
+        cfg_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+        config, identity, _fin, _f, _cp, _nav = load_nav(self.root)
+        js_h = hashlib.sha256((self.root / "visualizations/player/player.js").read_bytes()).hexdigest()[:8]
+        css_h = hashlib.sha256((self.root / "visualizations/player/player.css").read_bytes()).hexdigest()[:8]
+        astro_cfg = generate_astro_config(config, identity, [], {})
+        self.assertIn(f"visualizations/player/player.js?v={js_h}", astro_cfg)
+        self.assertIn(f"visualizations/player/player.css?v={css_h}", astro_cfg)
 
     def test_playground_config_sidebar_redirects_and_copy(self):
         from publishing.config import load_config
@@ -1179,9 +1198,9 @@ class TestPlaygroundIntegration(unittest.TestCase):
         (dist / "playground" / "index.html").write_text(
             '<!doctype html>\n<html lang="en" data-theme="dark">\n'
             '<script>\nconst query = new URLSearchParams(location.search);\n</script>\n'
-            '<link rel="stylesheet" href="player.css">\n'
-            '<link rel="stylesheet" href="playground.css">\n'
-            '<script defer src="playground.js"></script>\n'
+            '<link rel="stylesheet" href="player.css?v=12345678">\n'
+            '<link rel="stylesheet" href="playground.css?v=abcdef01">\n'
+            '<script defer src="playground.js?v=89abcdef"></script>\n'
             '<body>\n  <div id="playground-root" class="pg-shell"></div>\n</body>\n</html>\n',
             encoding="utf-8",
         )
@@ -1190,6 +1209,7 @@ class TestPlaygroundIntegration(unittest.TestCase):
         pg_html = (dist / "playground" / "index.html").read_text(encoding="utf-8")
         self.assertIn('<header class="header astro-yntsjkba">', pg_html)
         self.assertIn('/_astro/common.456.css', pg_html)
+        self.assertIn('<link rel="stylesheet" href="player.css?v=12345678">', pg_html)
         self.assertIn('/_astro/Search.abc.js', pg_html)
         self.assertIn('<template id="theme-icons">', pg_html)
         self.assertNotIn('cv-rainbow-header', pg_html)
