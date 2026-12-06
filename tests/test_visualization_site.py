@@ -121,6 +121,20 @@ class BuiltSiteTest(unittest.TestCase):
             write(page, '<h3 id="4-assigning-one-variable-to-another">')
             self.assertEqual(broken_site_links(root, config, 'https://o.github.io/r', root / 'dist'), [])
 
+    def test_decoy_tags_are_ignored_by_broken_site_links(self):
+        from types import SimpleNamespace
+        from publishing.visualization_config import VisualizationOptions
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            decoy_md = (
+                lesson(marker='<!-- <visualization decoy> -->\n<!-- </visualization> -->')
+                + '\n'
+                + lesson(marker='<!-- <visualization decoy unsupported> -->\n<!-- </visualization> -->')
+            )
+            write(root / 'en/lab.md', with_site_links(decoy_md, 'en', PAGE))
+            config = SimpleNamespace(visualizations=VisualizationOptions(roots=('en',)))
+            self.assertEqual(broken_site_links(root, config, 'https://o.github.io/r', root / 'dist'), [])
+
 
 class PlayerTest(unittest.TestCase):
     def test_player_is_one_line_and_cannot_close_its_script(self):
@@ -256,6 +270,87 @@ class EndToEndTest(unittest.TestCase):
         self.assertNotEqual(build.returncode, 0)
         self.assertIn('[VIS] cannot embed traces', build.stdout + build.stderr)
         self.assertNotIn('Traceback', build.stderr)
+
+    def test_decoy_and_decoy_unsupported_end_to_end(self):
+        decoy_tracer = '''import json, sys
+if sys.argv[1] == "revision":
+    print("fake-decoy-1")
+    sys.exit(0)
+source = open(sys.argv[sys.argv.index("--source") + 1]).read()
+flags = set(sys.argv[2:])
+if "--decoy" in flags and "--unsupported" in flags:
+    if "int* p = x;" in source:
+        sys.stderr.write("unsupported: this example does not compile; drop unsupported\\n")
+        sys.exit(1)
+    print(json.dumps({"format": 1, "kind": "decoy", "reason": "unsupported", "diagnostic": "unsupported: loops"}))
+elif "--decoy" in flags:
+    print(json.dumps({"format": 1, "kind": "decoy", "reason": "ill-formed", "diagnostic": "error: type mismatch"}))
+else:
+    print(json.dumps({"format": 1, "source": source}))
+'''
+        config = dict(BASE_CONFIG, visualizations={'roots': ['en/labs', 'ru/labs']},
+                      site_assets={'scripts': ['visualizations/player.js']})
+        write_config(self.root, config)
+        write(self.root / 'visualizations/generate.py', decoy_tracer)
+        (self.root / 'ru/lesson.md').unlink()
+
+        def doc(title, summary, bad_marker, unsup_marker):
+            return (
+                f'# {title}\n\n'
+                f'### 1. Bad\n\n```cpp\nint x = 1;\nint* p = x;\n```\n\n'
+                f'<details>\n<summary>{summary}</summary>\n\n{bad_marker}\n\n</details>\n\n'
+                f'### 2. Loop\n\n```cpp\nint s = 0;\nfor (int i = 0; i < 3; i++) s += i;\n```\n\n'
+                f'<details>\n<summary>{summary}</summary>\n\n{unsup_marker}\n\n</details>\n'
+            )
+
+        decoy_tag = '<!-- <visualization decoy> -->\n<!-- </visualization> -->'
+        unsup_tag = '<!-- <visualization decoy unsupported> -->\n<!-- </visualization> -->'
+
+        # A non-compiling snippet marked `decoy unsupported` must fail trace generation.
+        write(self.root / 'en/labs/common/01_computer_architecture.md',
+              doc('1. Architecture', 'Execution trace', unsup_tag, unsup_tag))
+        write(self.root / 'ru/labs/common/01_computer_architecture.md',
+              doc('1. Архитектура', 'Выполнение по шагам', unsup_tag, unsup_tag))
+        bad_gen = self.publish('visualizations', 'generate')
+        self.assertNotEqual(bad_gen.returncode, 0)
+        self.assertIn('drop unsupported', bad_gen.stderr)
+
+        # Valid `decoy` (ill-formed) and `decoy unsupported` (valid C++) succeed in both EN and RU.
+        write(self.root / 'en/labs/common/01_computer_architecture.md',
+              doc('1. Architecture', 'Execution trace', decoy_tag, unsup_tag))
+        write(self.root / 'ru/labs/common/01_computer_architecture.md',
+              doc('1. Архитектура', 'Выполнение по шагам', decoy_tag, unsup_tag))
+        self.assertEqual(self.publish('metadata', 'generate').returncode, 0)
+        en_md = (self.root / 'en/labs/common/01_computer_architecture.md').read_text()
+        ru_md = (self.root / 'ru/labs/common/01_computer_architecture.md').read_text()
+        self.assertIn(decoy_body('en'), en_md)
+        self.assertIn(decoy_body('en', unsupported=True), en_md)
+        self.assertNotIn('Step through', en_md)
+        self.assertIn(decoy_body('ru'), ru_md)
+        self.assertIn(decoy_body('ru', unsupported=True), ru_md)
+        self.assertNotIn('Пошаговое выполнение', ru_md)
+        self.assertEqual(ru_md.count('<summary>Выполнение по шагам</summary>'), 2)
+
+        gen = self.publish('visualizations', 'generate')
+        self.assertEqual(gen.returncode, 0, gen.stderr)
+        # Shared across EN and RU: exactly 2 trace files (one ill-formed, one unsupported).
+        self.assertEqual(len(list((self.root / '.cache/visualizations').glob('*.json'))), 2)
+        check = self.publish('publishing', 'check')
+        self.assertEqual(check.returncode, 0, check.stderr)
+
+        build = run_publish('projection', 'build', '--course-repo', str(self.root),
+                            '--out', str(self.out))
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        for slug, summary, notice in [
+            ('en/common/labs/computer-architecture', 'Execution trace', 'This example does not compile'),
+            ('ru/common/labs/computer-architecture', 'Выполнение по шагам', 'Этот пример не компилируется'),
+        ]:
+            projected = read_projected(self.out, slug)
+            self.assertIn(f'<summary>{summary}</summary>', projected)
+            self.assertIn('"kind":"decoy","reason":"ill-formed"', projected)
+            self.assertIn('"kind":"decoy","reason":"unsupported"', projected)
+            self.assertNotIn(notice, projected)
+            self.assertNotIn('visualization decoy', projected)
 
 
 if __name__ == '__main__':
