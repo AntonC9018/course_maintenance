@@ -7,7 +7,13 @@ import hashlib
 import tempfile
 import unittest
 
-from publishing.site_assets import head_entries, parse_site_assets
+from publishing.site_assets import (
+    head_entries,
+    parse_site_assets,
+    short_content_hash,
+    version_html_asset_urls,
+    versioned_url,
+)
 from publishing.visualization_site import (
     broken_site_links, decoy_body, heading_anchors, link_body, player, with_players, with_site_links,
 )
@@ -160,6 +166,29 @@ class SiteAssetsTest(unittest.TestCase):
                         {'scripts': ['../x.js']}, {'fonts': []}, {'scripts': 'p/player.js'}):
                 with self.subTest(raw=raw), self.assertRaises(ValueError):
                     parse_site_assets(raw, root)
+
+    def test_versioned_url_and_html_asset_rewriting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            asset = Path(tmp) / 'app.js'
+            asset.write_text('console.log(1);\n', encoding='utf-8')
+            digest = short_content_hash(asset)
+            self.assertEqual(len(digest), 8)
+            self.assertEqual(versioned_url('/a/app.js', None), '/a/app.js')
+            self.assertEqual(versioned_url('/a/app.js', asset), f'/a/app.js?v={digest}')
+            html_in = (
+                '<link rel="stylesheet" href="./player.css?v=old">'
+                "<script src='app.js'></script>"
+                '<a data-href="app.js">keep</a>'
+            )
+            rewritten = version_html_asset_urls(
+                html_in, {'player.css': '11223344', 'app.js': digest}
+            )
+            self.assertEqual(
+                rewritten,
+                '<link rel="stylesheet" href="./player.css?v=11223344">'
+                f"<script src='app.js?v={digest}'></script>"
+                '<a data-href="app.js">keep</a>',
+            )
 
 
 FAKE_TRACER = '''import json, sys

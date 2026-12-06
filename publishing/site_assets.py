@@ -5,10 +5,12 @@ from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
+import re
 
 from .visualization_config import contained_path
 
 PUBLIC_DIR = 'site-assets'
+SHORT_HASH_LEN = 8
 
 
 @dataclass(frozen=True)
@@ -46,13 +48,60 @@ def public_path(path: str) -> str:
     return f'{PUBLIC_DIR}/{path}'
 
 
+def short_content_hash(path: Path, length: int = SHORT_HASH_LEN) -> str:
+    """Short hex SHA-256 digest of ``path``'s bytes for cache-busting query strings."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:length]
+
+
+def versioned_url(
+    url: str,
+    source_file: Path | None = None,
+    *,
+    hash_length: int = SHORT_HASH_LEN,
+) -> str:
+    """Append ``?v=<short-hash>`` to ``url`` when ``source_file`` is given."""
+    if source_file is None:
+        return url
+    return f'{url}?v={short_content_hash(source_file, hash_length)}'
+
+
+def version_html_asset_urls(
+    html_text: str,
+    asset_hashes: dict[str, str],
+    *,
+    attrs: tuple[str, ...] = ('href', 'src'),
+) -> str:
+    """Rewrite local asset URLs in HTML attributes to include ``?v=<digest>``.
+
+    Preserves the original quote style and optional ``./`` prefix while replacing
+    any existing query string on matching asset filenames.
+    """
+    if not asset_hashes or not attrs:
+        return html_text
+    attr_group = '|'.join(re.escape(attr) for attr in attrs)
+    for asset_name, digest in asset_hashes.items():
+        if not digest:
+            continue
+        pattern = (
+            rf'(?<![A-Za-z0-9_-])({attr_group})=(["\'])(\./)?'
+            + re.escape(asset_name)
+            + r'(\?[^"\']*)?\2'
+        )
+        html_text = re.sub(
+            pattern,
+            lambda m, name=asset_name, d=digest: (
+                f'{m.group(1)}={m.group(2)}{m.group(3) or ""}{name}?v={d}{m.group(2)}'
+            ),
+            html_text,
+        )
+    return html_text
+
+
 def asset_url(path: str, base: str, repo: Path | None = None) -> str:
     """Public URL for a site asset, with a short content hash when `repo` is given."""
     url = base.rstrip('/') + '/' + public_path(path)
-    if repo is None:
-        return url
-    digest = hashlib.sha256(contained_path(repo, path).read_bytes()).hexdigest()[:8]
-    return f'{url}?v={digest}'
+    source = contained_path(repo, path) if repo is not None else None
+    return versioned_url(url, source)
 
 
 def head_entries(assets: SiteAssets, base: str, repo: Path | None = None) -> list[dict]:

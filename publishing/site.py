@@ -45,7 +45,7 @@ No Mermaid client JS is shipped and no SVGs are committed (DIAG-3).
 
 from __future__ import annotations
 
-import hashlib
+import html
 import json
 import re
 import shutil
@@ -56,7 +56,13 @@ from pathlib import Path
 
 from .options import PLAYGROUND_REQUIRED_FILES
 from .seo import derive_description, robots_txt, verification_files
-from .site_assets import copy_site_assets, head_entries, head_js
+from .site_assets import (
+    copy_site_assets,
+    head_entries,
+    head_js,
+    short_content_hash,
+    version_html_asset_urls,
+)
 from .visualization_config import contained_path
 
 PINNED_VERSIONS = {
@@ -501,45 +507,7 @@ def write_site_project(out_dir: Path, files: dict[str, str], copy_list,
     copy_site_assets(config.site_assets, config.course_repo, public)
     pg = getattr(config, "playground", None)
     if pg is not None:
-        pg_src = contained_path(config.course_repo, pg.source)
-        pg_dest = public / Path(*pg.route.strip("/").split("/"))
-        pg_dest.mkdir(parents=True, exist_ok=True)
-        pg_hashes = {
-            name: hashlib.sha256((pg_src / name).read_bytes()).hexdigest()[:8]
-            for name in ("player.css", "playground.css", "playground.js", "clang-worker.js")
-            if (pg_src / name).is_file()
-        }
-        for name in PLAYGROUND_REQUIRED_FILES:
-            raw_bytes = (pg_src / name).read_bytes()
-            if name == "playground.html":
-                html_text = raw_bytes.decode("utf-8")
-                for asset_name in ("player.css", "playground.css", "playground.js"):
-                    digest = pg_hashes.get(asset_name)
-                    if not digest:
-                        continue
-                    pattern = r'(href|src)=(["\'])(\./)?' + re.escape(asset_name) + r'(\?[^"\']*)?\2'
-                    html_text = re.sub(
-                        pattern,
-                        lambda m, a=asset_name, d=digest: (
-                            f"{m.group(1)}={m.group(2)}{m.group(3) or ''}{a}?v={d}{m.group(2)}"
-                        ),
-                        html_text,
-                    )
-                worker_digest = pg_hashes.get("clang-worker.js")
-                if worker_digest and "data-worker-url=" not in html_text:
-                    html_text = re.sub(
-                        r'(<div\b[^>]*\bid=(["\'])playground-root\2[^>]*)>',
-                        lambda m, d=worker_digest: f'{m.group(1)} data-worker-url="./clang-worker.js?v={d}">',
-                        html_text,
-                        count=1,
-                    )
-                (pg_dest / "index.html").write_text(html_text, encoding="utf-8")
-            else:
-                (pg_dest / name).write_bytes(raw_bytes)
-        wasm = pg_src / "clang-trace-frontend.wasm"
-        if wasm.is_file():
-            (pg_dest / "clang-trace-frontend.wasm").write_bytes(
-                wasm.read_bytes())
+        _copy_playground_files(pg, config.course_repo, public)
     dist_dir = out_dir / "dist"
     dist_dir.mkdir(parents=True, exist_ok=True)
     keep = dist_dir / ".gitkeep"
@@ -547,172 +515,192 @@ def write_site_project(out_dir: Path, files: dict[str, str], copy_list,
         keep.write_bytes(b"")
 
 
-def inject_playground_site_header(dist_dir: Path, config) -> bool:
-    """Inject the main-page Starlight header (without the playground button)
-    and its assets into ``dist/<playground.route>/index.html``.
-    """
-    import html as _html
-    import re as _re
+_PLAYGROUND_VERSIONED_ASSETS = ("player.css", "playground.css", "playground.js")
+_PLAYGROUND_WORKER_ASSET = "clang-worker.js"
+_PLAYER_CSS_LINK_RE = re.compile(
+    r'<link\s+(?:rel=(["\'])stylesheet\1\s+href=(["\'])(?:\./)?player\.css(?:\?[^"\']*)?\2'
+    r'|href=(["\'])(?:\./)?player\.css(?:\?[^"\']*)?\3\s+rel=(["\'])stylesheet\4)\s*/?>'
+)
 
-    pg = getattr(config, "playground", None)
-    if pg is None:
-        return False
-    pg_html_path = dist_dir / Path(*pg.route.strip("/").split("/")) / "index.html"
-    if not pg_html_path.is_file():
-        return False
 
-    def _find_locale_page(lang_code: str) -> str | None:
-        lang_dir = dist_dir / lang_code
-        if not lang_dir.is_dir():
-            return None
-        for p in sorted(lang_dir.rglob("index.html")):
-            try:
-                txt = p.read_text(encoding="utf-8")
-            except OSError:
-                continue
-            if '<header class="header' in txt and "<starlight-theme-select>" in txt:
-                return txt
+def _rewrite_playground_html(
+    html_text: str,
+    asset_hashes: dict[str, str],
+    worker_digest: str | None,
+) -> str:
+    """Cache-bust playground CSS/JS references and inject a versioned worker URL."""
+    html_text = version_html_asset_urls(html_text, asset_hashes)
+    if worker_digest and "data-worker-url=" not in html_text:
+        html_text = re.sub(
+            r'(<div\b[^>]*\bid=(["\'])playground-root\2[^>]*)>',
+            lambda m, d=worker_digest: f'{m.group(1)} data-worker-url="./{_PLAYGROUND_WORKER_ASSET}?v={d}">',
+            html_text,
+            count=1,
+        )
+    return html_text
+
+
+def _copy_playground_files(pg, course_repo: Path, public: Path) -> None:
+    """Copy playground assets into ``public/<pg.route>/`` with content-hashed URLs."""
+    pg_src = contained_path(course_repo, pg.source)
+    pg_dest = public / Path(*pg.route.strip("/").split("/"))
+    pg_dest.mkdir(parents=True, exist_ok=True)
+    asset_hashes = {
+        name: short_content_hash(pg_src / name)
+        for name in _PLAYGROUND_VERSIONED_ASSETS
+        if (pg_src / name).is_file()
+    }
+    worker_path = pg_src / _PLAYGROUND_WORKER_ASSET
+    worker_digest = short_content_hash(worker_path) if worker_path.is_file() else None
+    for name in PLAYGROUND_REQUIRED_FILES:
+        raw_bytes = (pg_src / name).read_bytes()
+        if name == "playground.html":
+            rewritten = _rewrite_playground_html(
+                raw_bytes.decode("utf-8"), asset_hashes, worker_digest)
+            (pg_dest / "index.html").write_text(rewritten, encoding="utf-8")
+        else:
+            (pg_dest / name).write_bytes(raw_bytes)
+    wasm = pg_src / "clang-trace-frontend.wasm"
+    if wasm.is_file():
+        (pg_dest / "clang-trace-frontend.wasm").write_bytes(wasm.read_bytes())
+
+
+def _find_starlight_locale_page(dist_dir: Path, lang_code: str) -> str | None:
+    """Return HTML of the first built Starlight page under ``dist_dir/<lang_code>/``."""
+    lang_dir = dist_dir / lang_code
+    if not lang_dir.is_dir():
         return None
+    for page in sorted(lang_dir.rglob("index.html")):
+        try:
+            text = page.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if '<header class="header' in text and "<starlight-theme-select>" in text:
+            return text
+    return None
 
-    default_lang = config.default_language
-    default_page = _find_locale_page(default_lang)
-    if default_page is None:
-        return False
 
-    header_m = _re.search(r'<header class="header\b.*?</header>', default_page, _re.S)
-    head_m = _re.search(r"<head>(.*?)</head>", default_page, _re.S)
-    if header_m is None or head_m is None:
-        return False
-
-    head_inner = head_m.group(1)
-    header_html = header_m.group(0)
-
-    # Exclude any .cv-rainbow-header link if present in static HTML.
-    header_html = _re.sub(
-        r'<a\b[^>]*\bcv-rainbow-header\b[^>]*>.*?</a>',
-        "",
-        header_html,
-        flags=_re.S,
-    )
-
-    # Extract Starlight head assets (favicon, theme-icons template, _astro CSS & page JS).
-    head_snippets: list[str] = []
-    fav_m = _re.search(r'<link\b[^>]*\brel="shortcut icon"[^>]*>', head_inner)
+def _extract_starlight_head_snippets(head_inner: str) -> list[str]:
+    """Extract Starlight favicon, theme-icons template, and ``/_astro/`` CSS/JS tags."""
+    snippets: list[str] = []
+    fav_m = re.search(r'<link\b[^>]*\brel="shortcut icon"[^>]*>', head_inner)
     if fav_m:
-        head_snippets.append(fav_m.group(0))
-    tmpl_m = _re.search(r'<template id="theme-icons">.*?</template>', head_inner, _re.S)
+        snippets.append(fav_m.group(0))
+    tmpl_m = re.search(r'<template id="theme-icons">.*?</template>', head_inner, re.S)
     if tmpl_m:
-        head_snippets.append(tmpl_m.group(0))
-    for link_m in _re.finditer(r'<link\b[^>]*\brel="stylesheet"[^>]*>', head_inner):
+        snippets.append(tmpl_m.group(0))
+    for link_m in re.finditer(r'<link\b[^>]*\brel="stylesheet"[^>]*>', head_inner):
         tag = link_m.group(0)
         if "/_astro/" in tag:
-            head_snippets.append(tag)
-    for scr_m in _re.finditer(r'<script\b[^>]*\bsrc="[^"]*/_astro/page\.[^"]*"[^>]*></script>', head_inner):
-        head_snippets.append(scr_m.group(0))
+            snippets.append(tag)
+    for scr_m in re.finditer(
+        r'<script\b[^>]*\bsrc="[^"]*/_astro/page\.[^"]*"[^>]*></script>', head_inner
+    ):
+        snippets.append(scr_m.group(0))
+    return snippets
 
-    # Collect per-language header strings from each built locale page.
-    locales_data: dict[str, dict] = {}
-    for lang in config.languages:
-        page_txt = _find_locale_page(lang.code) or default_page
-        hm = _re.search(r'<header class="header\b.*?</header>', page_txt, _re.S)
-        h_txt = hm.group(0) if hm else header_html
 
-        title_href = f"/{lang.code}/"
-        title_text = config.site_title.get(lang.code, "")
-        tm = _re.search(
-            r'<a\s+href="([^"]+)"[^>]*\bclass="[^"]*\bsite-title\b[^"]*"[^>]*>\s*<span[^>]*>(.*?)</span>\s*</a>',
-            h_txt,
-            _re.S,
-        )
-        if tm:
-            title_href = _html.unescape(tm.group(1))
-            title_text = _html.unescape(tm.group(2))
+def _extract_locale_header_strings(header_html: str, lang_code: str, fallback_title: str) -> dict:
+    """Parse localized site title, search, theme, and language labels from a Starlight header."""
+    title_href = f"/{lang_code}/"
+    title_text = fallback_title
+    tm = re.search(
+        r'<a\s+href="([^"]+)"[^>]*\bclass="[^"]*\bsite-title\b[^"]*"[^>]*>\s*<span[^>]*>(.*?)</span>\s*</a>',
+        header_html,
+        re.S,
+    )
+    if tm:
+        title_href = html.unescape(tm.group(1))
+        title_text = html.unescape(tm.group(2))
 
-        search_placeholder = "Search"
-        sm = _re.search(r'<site-search\b[^>]*\bdata-translations="([^"]*)"', h_txt)
-        if sm:
-            try:
-                tr = json.loads(_html.unescape(sm.group(1)))
-                if isinstance(tr, dict) and isinstance(tr.get("placeholder"), str):
-                    search_placeholder = tr["placeholder"]
-            except ValueError:
-                pass
+    search_placeholder = "Search"
+    sm = re.search(r'<site-search\b[^>]*\bdata-translations="([^"]*)"', header_html)
+    if sm:
+        try:
+            tr = json.loads(html.unescape(sm.group(1)))
+            if isinstance(tr, dict) and isinstance(tr.get("placeholder"), str):
+                search_placeholder = tr["placeholder"]
+        except ValueError:
+            pass
 
-        search_cancel = "Cancel"
-        cm = _re.search(r'<button\s+data-close-modal\b[^>]*>(.*?)</button>', h_txt, _re.S)
-        if cm:
-            search_cancel = _html.unescape(cm.group(1)).strip()
+    search_cancel = "Cancel"
+    cm = re.search(r'<button\s+data-close-modal\b[^>]*>(.*?)</button>', header_html, re.S)
+    if cm:
+        search_cancel = html.unescape(cm.group(1)).strip()
 
-        theme_label = "Select theme"
-        theme_options: dict[str, str] = {}
-        ts_m = _re.search(r"<starlight-theme-select>(.*?)</starlight-theme-select>", h_txt, _re.S)
-        if ts_m:
-            ts_inner = ts_m.group(1)
-            sr_m = _re.search(r'<span\s+class="sr-only[^"]*">(.*?)</span>', ts_inner, _re.S)
-            if sr_m:
-                theme_label = _html.unescape(sr_m.group(1)).strip()
-            for opt_m in _re.finditer(r'<option\s+value="([^"]+)"[^>]*>(.*?)</option>', ts_inner, _re.S):
-                theme_options[opt_m.group(1)] = _html.unescape(opt_m.group(2)).strip()
+    theme_label = "Select theme"
+    theme_options: dict[str, str] = {}
+    ts_m = re.search(r"<starlight-theme-select>(.*?)</starlight-theme-select>", header_html, re.S)
+    if ts_m:
+        ts_inner = ts_m.group(1)
+        sr_m = re.search(r'<span\s+class="sr-only[^"]*">(.*?)</span>', ts_inner, re.S)
+        if sr_m:
+            theme_label = html.unescape(sr_m.group(1)).strip()
+        for opt_m in re.finditer(r'<option\s+value="([^"]+)"[^>]*>(.*?)</option>', ts_inner, re.S):
+            theme_options[opt_m.group(1)] = html.unescape(opt_m.group(2)).strip()
 
-        lang_label = "Select language"
-        ls_m = _re.search(r"<starlight-lang-select>(.*?)</starlight-lang-select>", h_txt, _re.S)
-        if ls_m:
-            sr_m = _re.search(r'<span\s+class="sr-only[^"]*">(.*?)</span>', ls_m.group(1), _re.S)
-            if sr_m:
-                lang_label = _html.unescape(sr_m.group(1)).strip()
+    lang_label = "Select language"
+    ls_m = re.search(r"<starlight-lang-select>(.*?)</starlight-lang-select>", header_html, re.S)
+    if ls_m:
+        sr_m = re.search(r'<span\s+class="sr-only[^"]*">(.*?)</span>', ls_m.group(1), re.S)
+        if sr_m:
+            lang_label = html.unescape(sr_m.group(1)).strip()
 
-        locales_data[lang.code] = {
-            "titleHref": title_href,
-            "titleText": title_text,
-            "searchPlaceholder": search_placeholder,
-            "searchCancel": search_cancel,
-            "themeLabel": theme_label,
-            "themeOptions": theme_options,
-            "langLabel": lang_label,
-        }
+    return {
+        "titleHref": title_href,
+        "titleText": title_text,
+        "searchPlaceholder": search_placeholder,
+        "searchCancel": search_cancel,
+        "themeLabel": theme_label,
+        "themeOptions": theme_options,
+        "langLabel": lang_label,
+    }
 
-    # Rewrite <starlight-lang-select> options to use language codes ("en", "ru")
-    # and switch document.documentElement.lang in-place instead of navigating away.
-    def _rewrite_lang_select(match: _re.Match) -> str:
-        block = match.group(0)
-        options_html = "".join(
-            f'<option value="{_html.escape(l.code)}"'
-            f'{" selected" if l.code == default_lang else ""} class="astro-2z5xp7gb">'
-            f"{_html.escape(l.label)}</option>"
-            for l in config.languages
-        )
-        block = _re.sub(
+
+def _rewrite_starlight_lang_select(header_html: str, languages, default_lang: str) -> str:
+    """Rewrite ``<starlight-lang-select>`` to switch ``documentElement.lang`` in place."""
+    options_html = "".join(
+        f'<option value="{html.escape(lang.code)}"'
+        f'{" selected" if lang.code == default_lang else ""} class="astro-2z5xp7gb">'
+        f"{html.escape(lang.label)}</option>"
+        for lang in languages
+    )
+
+    def _replace_options(match: re.Match) -> str:
+        return re.sub(
             r"(<select\b[^>]*>).*?(</select>)",
             lambda m: f"{m.group(1)}{options_html}{m.group(2)}",
-            block,
-            flags=_re.S,
+            match.group(0),
+            flags=re.S,
         )
-        return block
 
-    header_html = _re.sub(
+    header_html = re.sub(
         r"<starlight-lang-select>.*?</starlight-lang-select>",
-        _rewrite_lang_select,
+        _replace_options,
         header_html,
-        flags=_re.S,
+        flags=re.S,
     )
-    header_html = _re.sub(
+    in_place_script = (
+        '<script type="module">'
+        "customElements.define('starlight-lang-select',class extends HTMLElement{"
+        "constructor(){super();const s=this.querySelector('select');"
+        "if(s){s.value=document.documentElement.lang||"
+        + json.dumps(default_lang)
+        + ";s.addEventListener('change',e=>{"
+        "if(e.currentTarget instanceof HTMLSelectElement){"
+        "document.documentElement.lang=e.currentTarget.value;"
+        "}});}}});"
+        "</script>"
+    )
+    return re.sub(
         r"<script\b[^>]*>[^<]*customElements\.define\([`'\" ]starlight-lang-select[`'\" ][^<]*</script>",
-        (
-            "<script type=\"module\">"
-            "customElements.define('starlight-lang-select',class extends HTMLElement{"
-            "constructor(){super();const s=this.querySelector('select');"
-            "if(s){s.value=document.documentElement.lang||"
-            + json.dumps(default_lang)
-            + ";s.addEventListener('change',e=>{"
-            "if(e.currentTarget instanceof HTMLSelectElement){"
-            "document.documentElement.lang=e.currentTarget.value;"
-            "}});}}});"
-            "</script>"
-        ),
+        in_place_script,
         header_html,
     )
 
-    theme_provider_script = (
+
+def _playground_theme_provider_script() -> str:
+    return (
         "<script>\n"
         "window.StarlightThemeProvider = (() => {\n"
         "  const query = new URLSearchParams(location.search);\n"
@@ -753,7 +741,9 @@ def inject_playground_site_header(dist_dir: Path, config) -> bool:
         "</script>"
     )
 
-    locale_sync_script = (
+
+def _playground_locale_sync_script(locales_data: dict[str, dict], default_lang: str) -> str:
+    return (
         "<script>\n"
         "(() => {\n"
         f"  const LOCALES = {json.dumps(locales_data, ensure_ascii=False)};\n"
@@ -815,37 +805,37 @@ def inject_playground_site_header(dist_dir: Path, config) -> bool:
         "</script>"
     )
 
-    pg_html = pg_html_path.read_text(encoding="utf-8")
-    # Ensure <html> carries the Starlight layout attributes so the header grid aligns identically.
-    html_class_m = _re.search(r'<html\b[^>]*\bclass="([^"]+)"', default_page)
-    html_class_attr = f' class="{html_class_m.group(1)}"' if html_class_m else ""
-    pg_html = _re.sub(
+
+def _inject_into_playground_html(
+    pg_html: str,
+    *,
+    html_class_attr: str,
+    injected_head: str,
+    header_html: str,
+    locale_sync_script: str,
+) -> str:
+    """Splice Starlight layout attributes, head assets, and header into playground HTML."""
+    pg_html = re.sub(
         r"<html\b([^>]*)>",
         lambda m: (
-            f"<html{m.group(1)} dir=\"ltr\" data-has-toc data-has-sidebar{html_class_attr}>"
+            f'<html{m.group(1)} dir="ltr" data-has-toc data-has-sidebar{html_class_attr}>'
             if "data-has-sidebar" not in m.group(1)
             else m.group(0)
         ),
         pg_html,
         count=1,
     )
-    # Replace the inline query theme/lang script with StarlightThemeProvider + head snippets.
-    injected_head = theme_provider_script + "\n" + "\n".join(head_snippets)
-    player_css_link = (
-        r'<link\s+(?:rel=(["\'])stylesheet\1\s+href=(["\'])(?:\./)?player\.css(?:\?[^"\']*)?\2'
-        r'|href=(["\'])(?:\./)?player\.css(?:\?[^"\']*)?\3\s+rel=(["\'])stylesheet\4)\s*/?>'
-    )
-    if "<script>" in pg_html and _re.search(player_css_link, pg_html):
-        pg_html = _re.sub(
-            rf"<script>.*?</script>\s*(?={player_css_link})",
+    has_player_css = _PLAYER_CSS_LINK_RE.search(pg_html) is not None
+    if "<script>" in pg_html and has_player_css:
+        pg_html = re.sub(
+            rf"<script>.*?</script>\s*(?={_PLAYER_CSS_LINK_RE.pattern})",
             lambda _m: injected_head + "\n",
             pg_html,
             count=1,
-            flags=_re.S,
+            flags=re.S,
         )
-    elif _re.search(player_css_link, pg_html):
-        pg_html = _re.sub(
-            player_css_link,
+    elif has_player_css:
+        pg_html = _PLAYER_CSS_LINK_RE.sub(
             lambda m: injected_head + "\n" + m.group(0),
             pg_html,
             count=1,
@@ -854,11 +844,63 @@ def inject_playground_site_header(dist_dir: Path, config) -> bool:
         pg_html = pg_html.replace("</head>", injected_head + "\n</head>", 1)
     elif "<body>" in pg_html:
         pg_html = pg_html.replace("<body>", injected_head + "\n<body>", 1)
-    # Inject the Starlight header right inside <body> before #playground-root.
-    pg_html = pg_html.replace(
+    return pg_html.replace(
         "<body>",
         "<body>\n  " + header_html + "\n  " + locale_sync_script,
         1,
+    )
+
+
+def inject_playground_site_header(dist_dir: Path, config) -> bool:
+    """Inject the main-page Starlight header (without the playground button)
+    and its assets into ``dist/<playground.route>/index.html``.
+    """
+    pg = getattr(config, "playground", None)
+    if pg is None:
+        return False
+    pg_html_path = dist_dir / Path(*pg.route.strip("/").split("/")) / "index.html"
+    if not pg_html_path.is_file():
+        return False
+
+    default_lang = config.default_language
+    default_page = _find_starlight_locale_page(dist_dir, default_lang)
+    if default_page is None:
+        return False
+
+    header_m = re.search(r'<header class="header\b.*?</header>', default_page, re.S)
+    head_m = re.search(r"<head>(.*?)</head>", default_page, re.S)
+    if header_m is None or head_m is None:
+        return False
+
+    # Exclude any .cv-rainbow-header link if present in static HTML.
+    header_html = re.sub(
+        r'<a\b[^>]*\bcv-rainbow-header\b[^>]*>.*?</a>',
+        "",
+        header_m.group(0),
+        flags=re.S,
+    )
+    head_snippets = _extract_starlight_head_snippets(head_m.group(1))
+
+    locales_data: dict[str, dict] = {}
+    for lang in config.languages:
+        page_txt = _find_starlight_locale_page(dist_dir, lang.code) or default_page
+        hm = re.search(r'<header class="header\b.*?</header>', page_txt, re.S)
+        h_txt = hm.group(0) if hm else header_html
+        locales_data[lang.code] = _extract_locale_header_strings(
+            h_txt, lang.code, config.site_title.get(lang.code, "")
+        )
+
+    header_html = _rewrite_starlight_lang_select(header_html, config.languages, default_lang)
+    html_class_m = re.search(r'<html\b[^>]*\bclass="([^"]+)"', default_page)
+    html_class_attr = f' class="{html_class_m.group(1)}"' if html_class_m else ""
+    injected_head = _playground_theme_provider_script() + "\n" + "\n".join(head_snippets)
+
+    pg_html = _inject_into_playground_html(
+        pg_html_path.read_text(encoding="utf-8"),
+        html_class_attr=html_class_attr,
+        injected_head=injected_head,
+        header_html=header_html,
+        locale_sync_script=_playground_locale_sync_script(locales_data, default_lang),
     )
     pg_html_path.write_text(pg_html, encoding="utf-8")
     return True
