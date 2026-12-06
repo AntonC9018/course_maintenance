@@ -826,20 +826,20 @@ def _inject_into_playground_html(
         count=1,
     )
     has_player_css = _PLAYER_CSS_LINK_RE.search(pg_html) is not None
-    if "<script>" in pg_html and has_player_css:
-        pg_html = re.sub(
+    if has_player_css:
+        pg_html, replaced = re.subn(
             rf"<script>.*?</script>\s*(?={_PLAYER_CSS_LINK_RE.pattern})",
             lambda _m: injected_head + "\n",
             pg_html,
             count=1,
             flags=re.S,
         )
-    elif has_player_css:
-        pg_html = _PLAYER_CSS_LINK_RE.sub(
-            lambda m: injected_head + "\n" + m.group(0),
-            pg_html,
-            count=1,
-        )
+        if not replaced:
+            pg_html = _PLAYER_CSS_LINK_RE.sub(
+                lambda m: injected_head + "\n" + m.group(0),
+                pg_html,
+                count=1,
+            )
     elif "</head>" in pg_html:
         pg_html = pg_html.replace("</head>", injected_head + "\n</head>", 1)
     elif "<body>" in pg_html:

@@ -1362,6 +1362,24 @@ class TestPlaygroundIntegration(unittest.TestCase):
             target = (self.out / "dist" / path_part.lstrip("/")) if path_part.startswith("/") else (dist_pg / path_part.lstrip("./"))
             self.assertTrue(target.is_file(), f"asset {url} did not resolve to an emitted file at {target}")
 
+    def test_inject_head_falls_back_when_script_is_not_before_player_css(self):
+        from publishing.site import _inject_into_playground_html
+        pg_html = (
+            '<!DOCTYPE html><html lang="en"><head>'
+            '<link rel="stylesheet" href="player.css?v=deadbeef">'
+            '<script>console.log("later");</script>'
+            '</head><body><div id="playground-root"></div></body></html>'
+        )
+        result = _inject_into_playground_html(
+            pg_html,
+            html_class_attr=' class="astro-x"',
+            injected_head='<link rel="stylesheet" href="/_astro/common.css">',
+            header_html='<header></header>',
+            locale_sync_script='<script>sync()</script>',
+        )
+        self.assertIn('<link rel="stylesheet" href="/_astro/common.css">\n<link rel="stylesheet" href="player.css?v=deadbeef">', result)
+        self.assertIn('<script>console.log("later");</script>', result)
+
 
 if __name__ == "__main__":
     unittest.main()
