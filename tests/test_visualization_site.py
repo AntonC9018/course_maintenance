@@ -332,7 +332,8 @@ else:
         decoy_tag = '<!-- <visualization decoy> -->\n<!-- </visualization> -->'
         unsup_tag = '<!-- <visualization decoy unsupported> -->\n<!-- </visualization> -->'
 
-        # A non-compiling snippet marked `decoy unsupported` must fail trace generation.
+        # Verify `visualizations generate` propagates non-zero tracer failure and stderr
+        # (compile verification itself lives in the tracer).
         write(self.root / 'en/labs/common/01_computer_architecture.md',
               doc('1. Architecture', 'Execution trace', unsup_tag, unsup_tag))
         write(self.root / 'ru/labs/common/01_computer_architecture.md',

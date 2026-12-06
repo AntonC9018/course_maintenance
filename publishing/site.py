@@ -524,7 +524,10 @@ _PLAYER_CSS_LINK_RE = re.compile(
 
 
 _DATA_WORKER_URL_ATTR_RE = re.compile(
-    r'\bdata-worker-url=(?:"[^"]*"|\'[^\']*\'|[^\s>]+)'
+    r'(?<![A-Za-z0-9_-])data-worker-url=(?:"[^"]*"|\'[^\']*\'|[^\s>]+)'
+)
+_PLAYGROUND_ROOT_DIV_RE = re.compile(
+    r'(<div\b[^>]*?(?<![A-Za-z0-9_-])id=(["\'])playground-root\2[^>]*?)(\s*/?)>'
 )
 
 
@@ -539,18 +542,14 @@ def _rewrite_playground_html(
         worker_attr = f'data-worker-url="./{_PLAYGROUND_WORKER_ASSET}?v={worker_digest}"'
 
         def _set_worker_url(match: re.Match[str]) -> str:
-            opening = match.group(1)
+            opening, closing = match.group(1), match.group(3)
             if _DATA_WORKER_URL_ATTR_RE.search(opening):
-                return _DATA_WORKER_URL_ATTR_RE.sub(
-                    lambda _a: worker_attr, opening, count=1) + ">"
-            return f"{opening} {worker_attr}>"
+                updated = _DATA_WORKER_URL_ATTR_RE.sub(
+                    lambda _a: worker_attr, opening, count=1)
+                return f"{updated}{closing}>"
+            return f"{opening} {worker_attr}{closing}>"
 
-        html_text = re.sub(
-            r'(<div\b[^>]*\bid=(["\'])playground-root\2[^>]*)>',
-            _set_worker_url,
-            html_text,
-            count=1,
-        )
+        html_text = _PLAYGROUND_ROOT_DIV_RE.sub(_set_worker_url, html_text, count=1)
     return html_text
 
 
@@ -566,14 +565,8 @@ def _copy_playground_files(pg, course_repo: Path, public: Path) -> None:
     asset_hashes = {
         name: short_bytes_hash(file_bytes[name])
         for name in _PLAYGROUND_VERSIONED_ASSETS
-        if name in file_bytes
     }
-    worker_bytes = file_bytes.get(_PLAYGROUND_WORKER_ASSET)
-    if worker_bytes is None:
-        worker_path = pg_src / _PLAYGROUND_WORKER_ASSET
-        if worker_path.is_file():
-            worker_bytes = worker_path.read_bytes()
-    worker_digest = short_bytes_hash(worker_bytes) if worker_bytes is not None else None
+    worker_digest = short_bytes_hash(file_bytes[_PLAYGROUND_WORKER_ASSET])
     for name, raw_bytes in file_bytes.items():
         if name == "playground.html":
             rewritten = _rewrite_playground_html(
@@ -846,31 +839,22 @@ def _inject_into_playground_html(
         pg_html,
         count=1,
     )
-    has_player_css = _PLAYER_CSS_LINK_RE.search(pg_html) is not None
-    if has_player_css:
-        replaced = False
-
-        def _replace_bootstrap_script(match: re.Match[str]) -> str:
-            nonlocal replaced
-            script = match.group(0)
-            if "URLSearchParams" in script or "dataset.theme" in script:
-                replaced = True
-                return injected_head + "\n"
-            return script
-
-        pg_html = re.sub(
-            rf"<script>.*?</script>\s*(?={_PLAYER_CSS_LINK_RE.pattern})",
-            _replace_bootstrap_script,
-            pg_html,
-            count=1,
+    player_css_match = _PLAYER_CSS_LINK_RE.search(pg_html)
+    if player_css_match is not None:
+        before = pg_html[: player_css_match.start()]
+        after = pg_html[player_css_match.start() :]
+        trailing_script = re.search(
+            r"<script>(?:(?!</script>).)*</script>\s*$",
+            before,
             flags=re.S,
         )
-        if not replaced:
-            pg_html = _PLAYER_CSS_LINK_RE.sub(
-                lambda m: injected_head + "\n" + m.group(0),
-                pg_html,
-                count=1,
-            )
+        if trailing_script is not None and (
+            "URLSearchParams" in trailing_script.group(0)
+            or "dataset.theme" in trailing_script.group(0)
+        ):
+            pg_html = before[: trailing_script.start()] + injected_head + "\n" + after
+        else:
+            pg_html = before + injected_head + "\n" + after
     elif "</head>" in pg_html:
         pg_html = pg_html.replace("</head>", injected_head + "\n</head>", 1)
     elif re.search(r"<body\b[^>]*>", pg_html):

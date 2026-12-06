@@ -1401,6 +1401,17 @@ class TestPlaygroundIntegration(unittest.TestCase):
             '<div id="playground-root" class="pg-shell" data-worker-url="./clang-worker.js?v=cafebabe"></div>',
             injected,
         )
+        # Do not match `data-id="playground-root"` or `x-data-worker-url=`, and preserve `/>`.
+        html_with_prefixed_attrs = (
+            '<div data-id="playground-root"></div>'
+            '<div id="playground-root" x-data-worker-url="./keep.js"/>'
+        )
+        safe = _rewrite_playground_html(html_with_prefixed_attrs, {}, "cafebabe")
+        self.assertIn('<div data-id="playground-root"></div>', safe)
+        self.assertIn(
+            '<div id="playground-root" x-data-worker-url="./keep.js" data-worker-url="./clang-worker.js?v=cafebabe"/>',
+            safe,
+        )
 
     def test_inject_head_preserves_unrelated_script_and_handles_attributed_body(self):
         from publishing.site import _inject_into_playground_html
@@ -1423,6 +1434,42 @@ class TestPlaygroundIntegration(unittest.TestCase):
             result,
         )
         self.assertIn('<body class="pg-page">\n  <header class="h"></header>\n  <script>sync()</script>', result)
+
+        # Two inline scripts before player.css: only the adjacent bootstrap script is replaced.
+        unrelated_then_bootstrap = (
+            '<!DOCTYPE html><html lang="en"><head>'
+            '<script>window.keep = 1;</script>\n'
+            '<script>const q = new URLSearchParams(location.search);</script>\n'
+            '<link rel="stylesheet" href="player.css?v=deadbeef">'
+            '</head><body></body></html>'
+        )
+        res1 = _inject_into_playground_html(
+            unrelated_then_bootstrap,
+            html_class_attr='',
+            injected_head='<link rel="stylesheet" href="/_astro/common.css">',
+            header_html='<header></header>',
+            locale_sync_script='',
+        )
+        self.assertIn('<script>window.keep = 1;</script>', res1)
+        self.assertNotIn('URLSearchParams', res1)
+        self.assertIn('<link rel="stylesheet" href="/_astro/common.css">\n<link rel="stylesheet" href="player.css?v=deadbeef">', res1)
+
+        bootstrap_then_unrelated = (
+            '<!DOCTYPE html><html lang="en"><head>'
+            '<script>const q = new URLSearchParams(location.search);</script>\n'
+            '<script>window.keep = 2;</script>\n'
+            '<link rel="stylesheet" href="player.css?v=deadbeef">'
+            '</head><body></body></html>'
+        )
+        res2 = _inject_into_playground_html(
+            bootstrap_then_unrelated,
+            html_class_attr='',
+            injected_head='<link rel="stylesheet" href="/_astro/common.css">',
+            header_html='<header></header>',
+            locale_sync_script='',
+        )
+        self.assertIn('<script>window.keep = 2;</script>', res2)
+        self.assertIn('<link rel="stylesheet" href="/_astro/common.css">\n<link rel="stylesheet" href="player.css?v=deadbeef">', res2)
 
 
 if __name__ == "__main__":
