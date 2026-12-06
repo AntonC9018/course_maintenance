@@ -48,9 +48,14 @@ def public_path(path: str) -> str:
     return f'{PUBLIC_DIR}/{path}'
 
 
+def short_bytes_hash(data: bytes, length: int = SHORT_HASH_LEN) -> str:
+    """Short hex SHA-256 digest of ``data`` for cache-busting query strings."""
+    return hashlib.sha256(data).hexdigest()[:length]
+
+
 def short_content_hash(path: Path, length: int = SHORT_HASH_LEN) -> str:
     """Short hex SHA-256 digest of ``path``'s bytes for cache-busting query strings."""
-    return hashlib.sha256(path.read_bytes()).hexdigest()[:length]
+    return short_bytes_hash(path.read_bytes(), length)
 
 
 def versioned_url(

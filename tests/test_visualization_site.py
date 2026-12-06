@@ -126,14 +126,40 @@ class BuiltSiteTest(unittest.TestCase):
         from publishing.visualization_config import VisualizationOptions
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            broken_url = 'https://o.github.io/r/en/lab/#missing-anchor'
             decoy_md = (
-                lesson(marker='<!-- <visualization decoy> -->\n<!-- </visualization> -->')
+                lesson(
+                    marker=(
+                        f'<!-- <visualization decoy> -->\n'
+                        f'[Broken]({broken_url})\n'
+                        f'<!-- </visualization> -->'
+                    )
+                )
                 + '\n'
-                + lesson(marker='<!-- <visualization decoy unsupported> -->\n<!-- </visualization> -->')
+                + lesson(
+                    marker=(
+                        f'<!-- <visualization decoy unsupported> -->\n'
+                        f'[Broken]({broken_url})\n'
+                        f'<!-- </visualization> -->'
+                    )
+                )
             )
-            write(root / 'en/lab.md', with_site_links(decoy_md, 'en', PAGE))
+            write(root / 'en/lab.md', decoy_md)
             config = SimpleNamespace(visualizations=VisualizationOptions(roots=('en',)))
             self.assertEqual(broken_site_links(root, config, 'https://o.github.io/r', root / 'dist'), [])
+            # An identical broken URL inside a non-decoy tag IS reported.
+            non_decoy_md = lesson(
+                marker=(
+                    f'<!-- <visualization> -->\n'
+                    f'[Broken]({broken_url})\n'
+                    f'<!-- </visualization> -->'
+                )
+            )
+            write(root / 'en/lab.md', non_decoy_md)
+            self.assertEqual(
+                len(broken_site_links(root, config, 'https://o.github.io/r', root / 'dist')),
+                1,
+            )
 
 
 class PlayerTest(unittest.TestCase):

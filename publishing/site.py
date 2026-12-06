@@ -60,7 +60,7 @@ from .site_assets import (
     copy_site_assets,
     head_entries,
     head_js,
-    short_content_hash,
+    short_bytes_hash,
     version_html_asset_urls,
 )
 from .visualization_config import contained_path
@@ -523,6 +523,11 @@ _PLAYER_CSS_LINK_RE = re.compile(
 )
 
 
+_DATA_WORKER_URL_ATTR_RE = re.compile(
+    r'\bdata-worker-url=(?:"[^"]*"|\'[^\']*\'|[^\s>]+)'
+)
+
+
 def _rewrite_playground_html(
     html_text: str,
     asset_hashes: dict[str, str],
@@ -530,10 +535,19 @@ def _rewrite_playground_html(
 ) -> str:
     """Cache-bust playground CSS/JS references and inject a versioned worker URL."""
     html_text = version_html_asset_urls(html_text, asset_hashes)
-    if worker_digest and "data-worker-url=" not in html_text:
+    if worker_digest:
+        worker_attr = f'data-worker-url="./{_PLAYGROUND_WORKER_ASSET}?v={worker_digest}"'
+
+        def _set_worker_url(match: re.Match[str]) -> str:
+            opening = match.group(1)
+            if _DATA_WORKER_URL_ATTR_RE.search(opening):
+                return _DATA_WORKER_URL_ATTR_RE.sub(
+                    lambda _a: worker_attr, opening, count=1) + ">"
+            return f"{opening} {worker_attr}>"
+
         html_text = re.sub(
             r'(<div\b[^>]*\bid=(["\'])playground-root\2[^>]*)>',
-            lambda m, d=worker_digest: f'{m.group(1)} data-worker-url="./{_PLAYGROUND_WORKER_ASSET}?v={d}">',
+            _set_worker_url,
             html_text,
             count=1,
         )
@@ -545,15 +559,22 @@ def _copy_playground_files(pg, course_repo: Path, public: Path) -> None:
     pg_src = contained_path(course_repo, pg.source)
     pg_dest = public / Path(*pg.route.strip("/").split("/"))
     pg_dest.mkdir(parents=True, exist_ok=True)
-    asset_hashes = {
-        name: short_content_hash(pg_src / name)
-        for name in _PLAYGROUND_VERSIONED_ASSETS
-        if (pg_src / name).is_file()
+    file_bytes = {
+        name: (pg_src / name).read_bytes()
+        for name in PLAYGROUND_REQUIRED_FILES
     }
-    worker_path = pg_src / _PLAYGROUND_WORKER_ASSET
-    worker_digest = short_content_hash(worker_path) if worker_path.is_file() else None
-    for name in PLAYGROUND_REQUIRED_FILES:
-        raw_bytes = (pg_src / name).read_bytes()
+    asset_hashes = {
+        name: short_bytes_hash(file_bytes[name])
+        for name in _PLAYGROUND_VERSIONED_ASSETS
+        if name in file_bytes
+    }
+    worker_bytes = file_bytes.get(_PLAYGROUND_WORKER_ASSET)
+    if worker_bytes is None:
+        worker_path = pg_src / _PLAYGROUND_WORKER_ASSET
+        if worker_path.is_file():
+            worker_bytes = worker_path.read_bytes()
+    worker_digest = short_bytes_hash(worker_bytes) if worker_bytes is not None else None
+    for name, raw_bytes in file_bytes.items():
         if name == "playground.html":
             rewritten = _rewrite_playground_html(
                 raw_bytes.decode("utf-8"), asset_hashes, worker_digest)
@@ -827,9 +848,19 @@ def _inject_into_playground_html(
     )
     has_player_css = _PLAYER_CSS_LINK_RE.search(pg_html) is not None
     if has_player_css:
-        pg_html, replaced = re.subn(
+        replaced = False
+
+        def _replace_bootstrap_script(match: re.Match[str]) -> str:
+            nonlocal replaced
+            script = match.group(0)
+            if "URLSearchParams" in script or "dataset.theme" in script:
+                replaced = True
+                return injected_head + "\n"
+            return script
+
+        pg_html = re.sub(
             rf"<script>.*?</script>\s*(?={_PLAYER_CSS_LINK_RE.pattern})",
-            lambda _m: injected_head + "\n",
+            _replace_bootstrap_script,
             pg_html,
             count=1,
             flags=re.S,
@@ -842,12 +873,18 @@ def _inject_into_playground_html(
             )
     elif "</head>" in pg_html:
         pg_html = pg_html.replace("</head>", injected_head + "\n</head>", 1)
-    elif "<body>" in pg_html:
-        pg_html = pg_html.replace("<body>", injected_head + "\n<body>", 1)
-    return pg_html.replace(
-        "<body>",
-        "<body>\n  " + header_html + "\n  " + locale_sync_script,
-        1,
+    elif re.search(r"<body\b[^>]*>", pg_html):
+        pg_html = re.sub(
+            r"<body\b[^>]*>",
+            lambda m: injected_head + "\n" + m.group(0),
+            pg_html,
+            count=1,
+        )
+    return re.sub(
+        r"<body\b[^>]*>",
+        lambda m: m.group(0) + "\n  " + header_html + "\n  " + locale_sync_script,
+        pg_html,
+        count=1,
     )
 
 

@@ -1380,6 +1380,50 @@ class TestPlaygroundIntegration(unittest.TestCase):
         self.assertIn('<link rel="stylesheet" href="/_astro/common.css">\n<link rel="stylesheet" href="player.css?v=deadbeef">', result)
         self.assertIn('<script>console.log("later");</script>', result)
 
+    def test_rewrite_playground_html_replaces_existing_worker_url_and_ignores_other_elements(self):
+        from publishing.site import _rewrite_playground_html
+        html_with_existing = (
+            '<div data-worker-url="./other.js"></div>'
+            '<div id="playground-root" data-worker-url="./old.js" class="pg-shell"></div>'
+        )
+        updated = _rewrite_playground_html(html_with_existing, {}, "cafebabe")
+        self.assertIn('<div data-worker-url="./other.js"></div>', updated)
+        self.assertIn(
+            '<div id="playground-root" data-worker-url="./clang-worker.js?v=cafebabe" class="pg-shell"></div>',
+            updated,
+        )
+        html_with_unrelated = (
+            '<div data-worker-url="./other.js"></div>'
+            '<div id="playground-root" class="pg-shell"></div>'
+        )
+        injected = _rewrite_playground_html(html_with_unrelated, {}, "cafebabe")
+        self.assertIn(
+            '<div id="playground-root" class="pg-shell" data-worker-url="./clang-worker.js?v=cafebabe"></div>',
+            injected,
+        )
+
+    def test_inject_head_preserves_unrelated_script_and_handles_attributed_body(self):
+        from publishing.site import _inject_into_playground_html
+        pg_html = (
+            '<!DOCTYPE html><html lang="en"><head>'
+            '<script>window.customFlag = true;</script>\n'
+            '<link rel="stylesheet" href="player.css?v=deadbeef">'
+            '</head><body class="pg-page"><div id="playground-root"></div></body></html>'
+        )
+        result = _inject_into_playground_html(
+            pg_html,
+            html_class_attr=' class="astro-x"',
+            injected_head='<link rel="stylesheet" href="/_astro/common.css">',
+            header_html='<header class="h"></header>',
+            locale_sync_script='<script>sync()</script>',
+        )
+        self.assertIn('<script>window.customFlag = true;</script>', result)
+        self.assertIn(
+            '<link rel="stylesheet" href="/_astro/common.css">\n<link rel="stylesheet" href="player.css?v=deadbeef">',
+            result,
+        )
+        self.assertIn('<body class="pg-page">\n  <header class="h"></header>\n  <script>sync()</script>', result)
+
 
 if __name__ == "__main__":
     unittest.main()
