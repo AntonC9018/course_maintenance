@@ -1129,6 +1129,50 @@ class TestPlaygroundIntegration(unittest.TestCase):
         self.assertTrue((pub_pg / "player.css").is_file())
         self.assertTrue((pub_pg / "clang-trace-frontend.wasm").is_file())
 
+        import hashlib
+        from html.parser import HTMLParser
+        from urllib.parse import urlsplit
+
+        index_html = (pub_pg / "index.html").read_text(encoding="utf-8")
+        # Regression: non-raw f-string `\2` used to emit ASCII STX (\x02) instead of closing quotes.
+        self.assertNotIn("\x02", index_html)
+        for ch in index_html:
+            self.assertFalse(ord(ch) < 32 and ch not in "\n\r\t", f"control char {ord(ch):#x} in index.html")
+
+        class _AssetParser(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.stylesheets: list[str] = []
+                self.scripts: list[str] = []
+
+            def handle_starttag(self, tag, attrs):
+                attr_map = dict(attrs)
+                if tag == "link" and attr_map.get("rel") == "stylesheet" and "href" in attr_map:
+                    self.stylesheets.append(attr_map["href"])
+                elif tag == "script" and "src" in attr_map:
+                    self.scripts.append(attr_map["src"])
+
+        parsed = _AssetParser()
+        parsed.feed(index_html)
+        expected_hashes = {
+            name: hashlib.sha256((pub_pg / name).read_bytes()).hexdigest()[:8]
+            for name in ("player.css", "playground.css", "playground.js")
+        }
+        self.assertEqual(
+            parsed.stylesheets,
+            [
+                f"player.css?v={expected_hashes['player.css']}",
+                f"playground.css?v={expected_hashes['playground.css']}",
+            ],
+        )
+        self.assertEqual(
+            parsed.scripts,
+            [f"playground.js?v={expected_hashes['playground.js']}"],
+        )
+        for url in (*parsed.stylesheets, *parsed.scripts):
+            rel = urlsplit(url).path.lstrip("./")
+            self.assertTrue((pub_pg / rel).is_file(), f"emitted file missing for {url}")
+
     def test_playground_missing_file_rejected(self):
         from publishing.config import ConfigError, load_config
         (self.root / "visualizations/player/playground.js").unlink()
@@ -1218,6 +1262,349 @@ class TestPlaygroundIntegration(unittest.TestCase):
         self.assertIn('"Курс RU"', pg_html)
         self.assertIn('"Выберите тему"', pg_html)
         self.assertIn('id="playground-root"', pg_html)
+
+    def test_playground_write_then_header_injection_preserves_all_css_and_assets(self):
+        import hashlib
+        import shutil
+        from html.parser import HTMLParser
+        from types import SimpleNamespace
+        from urllib.parse import urlsplit
+        from publishing.site import run_site_build
+
+        # Match the real visualizations/player/playground.html structure verbatim.
+        real_pg_html = (
+            '<!doctype html>\n'
+            '<html lang="en" data-theme="dark">\n'
+            '<meta charset="utf-8">\n'
+            '<title>Playground</title>\n'
+            '<script>\nconst query = new URLSearchParams(location.search);\n</script>\n'
+            '<link rel="stylesheet" href="player.css">\n'
+            '<link rel="stylesheet" href="playground.css">\n'
+            '<script defer src="playground.js"></script>\n'
+            '<body>\n'
+            '  <div id="playground-root" class="pg-shell"></div>\n'
+            '</body>\n'
+            '</html>\n'
+        )
+        (self.root / "visualizations/player/playground.html").write_text(real_pg_html, encoding="utf-8")
+
+        en_page = (
+            '<!DOCTYPE html><html lang="en" dir="ltr" data-theme="dark" data-has-toc data-has-sidebar class="astro-g5ptsecz">'
+            '<head>'
+            '<link rel="shortcut icon" href="/favicon.svg" type="image/svg+xml"/>'
+            '<template id="theme-icons"><svg class="light"></svg><svg class="dark"></svg><svg class="auto"></svg></template>'
+            '<link rel="stylesheet" href="/_astro/common.456.css">'
+            '<script type="module" src="/_astro/page.789.js"></script>'
+            '</head>'
+            '<body>'
+            '<header class="header astro-yntsjkba"><div class="header astro-by6fddyj">'
+            '<a href="/en/" class="site-title"><span>Course EN</span></a>'
+            '<starlight-theme-select><label><span class="sr-only">Select theme</span>'
+            '<select><option value="dark">Dark</option></select></label></starlight-theme-select>'
+            '<starlight-lang-select><label><span class="sr-only">Select language</span>'
+            '<select><option value="/en/first/" selected>English</option></select></label></starlight-lang-select>'
+            '</div></header>'
+            '</body></html>'
+        )
+
+        def fake_npm_build(out_dir: Path):
+            shutil.copytree(out_dir / "public", out_dir / "dist", dirs_exist_ok=True)
+            (out_dir / "dist" / "en" / "first").mkdir(parents=True, exist_ok=True)
+            (out_dir / "dist" / "en" / "first" / "index.html").write_text(en_page, encoding="utf-8")
+            (out_dir / "dist" / "_astro").mkdir(parents=True, exist_ok=True)
+            (out_dir / "dist" / "_astro" / "common.456.css").write_text("header {}\n", encoding="utf-8")
+            (out_dir / "dist" / "_astro" / "page.789.js").write_text("export {};\n", encoding="utf-8")
+            return 0, "ok"
+
+        with mock.patch("publishing.site.run_npm_build", side_effect=fake_npm_build):
+            code = run_site_build(self.root, SimpleNamespace(out=str(self.out), check=False))
+        self.assertEqual(code, 0)
+
+        dist_pg = self.out / "dist" / "playground"
+        pg_html = (dist_pg / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn("\x02", pg_html)
+
+        class _Parser(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.stylesheets: list[str] = []
+                self.scripts: list[str] = []
+                self.worker_url: str | None = None
+
+            def handle_starttag(self, tag, attrs):
+                attr_map = dict(attrs)
+                if tag == "link" and attr_map.get("rel") == "stylesheet" and "href" in attr_map:
+                    self.stylesheets.append(attr_map["href"])
+                elif tag == "script" and "src" in attr_map:
+                    self.scripts.append(attr_map["src"])
+                elif tag == "div" and attr_map.get("id") == "playground-root":
+                    self.worker_url = attr_map.get("data-worker-url")
+
+        parsed = _Parser()
+        parsed.feed(pg_html)
+        hashes = {
+            name: hashlib.sha256((dist_pg / name).read_bytes()).hexdigest()[:8]
+            for name in ("player.css", "playground.css", "playground.js", "clang-worker.js")
+        }
+        # Starlight CSS loads first, followed by player.css and playground.css with matching hashes.
+        self.assertEqual(
+            parsed.stylesheets,
+            [
+                "/_astro/common.456.css",
+                f"player.css?v={hashes['player.css']}",
+                f"playground.css?v={hashes['playground.css']}",
+            ],
+        )
+        self.assertNotIn("const query = new URLSearchParams(location.search);\n</script>", pg_html)
+        self.assertEqual(pg_html.count("window.StarlightThemeProvider"), 1)
+        self.assertEqual(pg_html.count('<header class="header'), 1)
+        self.assertIn(f"playground.js?v={hashes['playground.js']}", parsed.scripts)
+        self.assertEqual(parsed.worker_url, f"./clang-worker.js?v={hashes['clang-worker.js']}")
+        for url in (*parsed.stylesheets, *parsed.scripts, parsed.worker_url):
+            path_part = urlsplit(url).path
+            target = (self.out / "dist" / path_part.lstrip("/")) if path_part.startswith("/") else (dist_pg / path_part.lstrip("./"))
+            self.assertTrue(target.is_file(), f"asset {url} did not resolve to an emitted file at {target}")
+
+    def test_inject_head_falls_back_when_script_is_not_before_player_css(self):
+        from publishing.site import _inject_into_playground_html
+        pg_html = (
+            '<!DOCTYPE html><html lang="en"><head>'
+            '<link rel="stylesheet" href="player.css?v=deadbeef">'
+            '<script>console.log("later");</script>'
+            '</head><body><div id="playground-root"></div></body></html>'
+        )
+        result = _inject_into_playground_html(
+            pg_html,
+            html_class_attr=' class="astro-x"',
+            injected_head='<link rel="stylesheet" href="/_astro/common.css">',
+            header_html='<header></header>',
+            locale_sync_script='<script>sync()</script>',
+        )
+        self.assertIn('<link rel="stylesheet" href="/_astro/common.css">\n<link rel="stylesheet" href="player.css?v=deadbeef">', result)
+        self.assertIn('<script>console.log("later");</script>', result)
+
+    def test_rewrite_playground_html_replaces_existing_worker_url_and_ignores_other_elements(self):
+        from publishing.site import _rewrite_playground_html
+        html_with_existing = (
+            '<div data-worker-url="./other.js"></div>'
+            '<div id="playground-root" data-worker-url="./old.js" class="pg-shell"></div>'
+        )
+        updated = _rewrite_playground_html(html_with_existing, {}, "cafebabe")
+        self.assertIn('<div data-worker-url="./other.js"></div>', updated)
+        self.assertIn(
+            '<div id="playground-root" data-worker-url="./clang-worker.js?v=cafebabe" class="pg-shell"></div>',
+            updated,
+        )
+        html_with_unrelated = (
+            '<div data-worker-url="./other.js"></div>'
+            '<div id="playground-root" class="pg-shell"></div>'
+        )
+        injected = _rewrite_playground_html(html_with_unrelated, {}, "cafebabe")
+        self.assertIn(
+            '<div id="playground-root" class="pg-shell" data-worker-url="./clang-worker.js?v=cafebabe"></div>',
+            injected,
+        )
+        # Do not match `data-id="playground-root"` or `x-data-worker-url=`, and preserve `/>`.
+        html_with_prefixed_attrs = (
+            '<div data-id="playground-root"></div>'
+            '<div id="playground-root" x-data-worker-url="./keep.js"/>'
+        )
+        safe = _rewrite_playground_html(html_with_prefixed_attrs, {}, "cafebabe")
+        self.assertIn('<div data-id="playground-root"></div>', safe)
+        self.assertIn(
+            '<div id="playground-root" x-data-worker-url="./keep.js" data-worker-url="./clang-worker.js?v=cafebabe"/>',
+            safe,
+        )
+
+    def test_inject_head_preserves_unrelated_script_and_handles_attributed_body(self):
+        from publishing.site import _inject_into_playground_html
+        pg_html = (
+            '<!DOCTYPE html><html lang="en"><head>'
+            '<script>window.customFlag = true;</script>\n'
+            '<link rel="stylesheet" href="player.css?v=deadbeef">'
+            '</head><body class="pg-page"><div id="playground-root"></div></body></html>'
+        )
+        result = _inject_into_playground_html(
+            pg_html,
+            html_class_attr=' class="astro-x"',
+            injected_head='<link rel="stylesheet" href="/_astro/common.css">',
+            header_html='<header class="h"></header>',
+            locale_sync_script='<script>sync()</script>',
+        )
+        self.assertIn('<script>window.customFlag = true;</script>', result)
+        self.assertIn(
+            '<link rel="stylesheet" href="/_astro/common.css">\n<link rel="stylesheet" href="player.css?v=deadbeef">',
+            result,
+        )
+        self.assertIn('<body class="pg-page">\n  <header class="h"></header>\n  <script>sync()</script>', result)
+
+        # Two inline scripts before player.css: only the adjacent bootstrap script is replaced.
+        unrelated_then_bootstrap = (
+            '<!DOCTYPE html><html lang="en"><head>'
+            '<script>window.keep = 1;</script>\n'
+            '<script>const q = new URLSearchParams(location.search);</script>\n'
+            '<link rel="stylesheet" href="player.css?v=deadbeef">'
+            '</head><body></body></html>'
+        )
+        res1 = _inject_into_playground_html(
+            unrelated_then_bootstrap,
+            html_class_attr='',
+            injected_head='<link rel="stylesheet" href="/_astro/common.css">',
+            header_html='<header></header>',
+            locale_sync_script='',
+        )
+        self.assertIn('<script>window.keep = 1;</script>', res1)
+        self.assertNotIn('URLSearchParams', res1)
+        self.assertIn('<link rel="stylesheet" href="/_astro/common.css">\n<link rel="stylesheet" href="player.css?v=deadbeef">', res1)
+
+        bootstrap_then_unrelated = (
+            '<!DOCTYPE html><html lang="en"><head>'
+            '<script>const q = new URLSearchParams(location.search);</script>\n'
+            '<script>window.keep = 2;</script>\n'
+            '<link rel="stylesheet" href="player.css?v=deadbeef">'
+            '</head><body></body></html>'
+        )
+        res2 = _inject_into_playground_html(
+            bootstrap_then_unrelated,
+            html_class_attr='',
+            injected_head='<link rel="stylesheet" href="/_astro/common.css">',
+            header_html='<header></header>',
+            locale_sync_script='',
+        )
+        self.assertIn('<script>window.keep = 2;</script>', res2)
+        self.assertIn('<link rel="stylesheet" href="/_astro/common.css">\n<link rel="stylesheet" href="player.css?v=deadbeef">', res2)
+
+    def test_rewrite_and_inject_handle_extra_attrs_comments_quotes_and_fallbacks(self):
+        from publishing.site import (
+            _inject_into_playground_html,
+            _playground_locale_sync_script,
+            _rewrite_playground_html,
+        )
+        # Comments, quoted '>' in attrs, non-div root, and data-worker-url text inside another attr.
+        tricky = (
+            '<!-- <div id="playground-root"></div> -->'
+            '<main id="playground-root" title="a>b data-worker-url=fake"></main>'
+        )
+        rewritten = _rewrite_playground_html(tricky, {}, "11223344")
+        self.assertIn('<!-- <div id="playground-root"></div> -->', rewritten)
+        self.assertIn(
+            '<main id="playground-root" title="a>b data-worker-url=fake" data-worker-url="./clang-worker.js?v=11223344"></main>',
+            rewritten,
+        )
+
+        # Extra attributes on player.css link still place Starlight CSS first and replace bootstrap script.
+        extra_attr_html = (
+            '<!doctype html><html lang="en">'
+            '<script>const q = new URLSearchParams(location.search);</script>\n'
+            '<link rel="stylesheet" href="player.css?v=1" crossorigin>\n'
+            '<link rel="stylesheet" href="playground.css?v=2">\n'
+            '<body></body></html>'
+        )
+        injected = _inject_into_playground_html(
+            extra_attr_html,
+            html_class_attr='',
+            injected_head='<link rel="stylesheet" href="/_astro/common.css">',
+            header_html='<header></header>',
+            locale_sync_script='',
+        )
+        self.assertNotIn("URLSearchParams", injected)
+        self.assertLess(
+            injected.index('/_astro/common.css'),
+            injected.index('player.css?v=1'),
+        )
+
+        # Fallback without player.css still inserts Starlight CSS before playground.css.
+        no_player_css = (
+            '<!doctype html><html lang="en">'
+            '<link rel="stylesheet" href="playground.css?v=2">\n'
+            '<body></body></html>'
+        )
+        fallback = _inject_into_playground_html(
+            no_player_css,
+            html_class_attr='',
+            injected_head='<link rel="stylesheet" href="/_astro/common.css">',
+            header_html='<header></header>',
+            locale_sync_script='',
+        )
+        self.assertLess(
+            fallback.index('/_astro/common.css'),
+            fallback.index('playground.css?v=2'),
+        )
+
+        # Locale sync script escapes '<' so '</script>' in labels cannot break inline script.
+        script = _playground_locale_sync_script(
+            {"en": {"titleText": "A </script> B"}}, "en"
+        )
+        self.assertNotIn("A </script> B", script)
+        self.assertIn("\\u003c/script>", script)
+
+    def test_html_parser_offsets_unquoted_attrs_comments_and_head_boundaries(self):
+        from types import SimpleNamespace
+        from publishing.site import (
+            _inject_into_playground_html,
+            _rewrite_playground_html,
+            _rewrite_starlight_lang_select,
+        )
+        # Non-LF line breaks (\r, \f, \u2028) mixed with \n must not shift tag offsets.
+        mixed_nl = (
+            "<!doctype html>\r\n"
+            "<!--\rform\ffeed\u2028sep-->\n"
+            '<html lang="en" class="pg-custom">\n'
+            '<head><title>PG</title></head>\n'
+            '<body><div id="playground-root" data-worker-url=./clang-worker.js?v=old data-base=/app/></div>'
+            '<script defer src="playground.js"></script></body></html>'
+        )
+        rewritten = _rewrite_playground_html(mixed_nl, {"playground.js": "abcdef01"}, "deadbeef")
+        self.assertIn(
+            '<div id="playground-root" data-worker-url="./clang-worker.js?v=deadbeef" data-base=/app/></div>',
+            rewritten,
+        )
+        self.assertIn('<script defer src="playground.js?v=abcdef01"></script>', rewritten)
+
+        # Missing player.css when <script> lives in <body> must still inject into <head>,
+        # and merge Starlight classes into existing <html class="..."> without duplicate class attrs.
+        injected = _inject_into_playground_html(
+            rewritten,
+            html_class_attr=' class="astro-g5ptsecz"',
+            injected_head='<link rel="stylesheet" href="/_astro/common.css">',
+            header_html='<header class="h"></header>',
+            locale_sync_script='<script>sync()</script>',
+        )
+        self.assertIn('class="pg-custom astro-g5ptsecz"', injected)
+        self.assertEqual(injected.split("<head>")[0].count("class="), 1)
+        self.assertLess(injected.index("/_astro/common.css"), injected.index("</head>"))
+        self.assertLess(injected.index("</head>"), injected.index('<header class="h"></header>'))
+
+        # Commented <script> with URLSearchParams before an unrelated <script> must not swallow it;
+        # commented <html> must not be mutated.
+        commented = (
+            '<!-- <html> -->\n'
+            '<!doctype html><html lang="en"><head>'
+            '<!-- <script>const q = new URLSearchParams(location.search); -->\n'
+            '<script>window.keep = 1;</script>\n'
+            '<link rel="stylesheet" href="player.css?v=1">'
+            '</head><body></body></html>'
+        )
+        res = _inject_into_playground_html(
+            commented,
+            html_class_attr=' class="astro-x"',
+            injected_head='<link rel="stylesheet" href="/_astro/common.css">',
+            header_html='<header></header>',
+            locale_sync_script='',
+        )
+        self.assertIn('<!-- <html> -->', res)
+        self.assertIn('<script>window.keep = 1;</script>', res)
+        self.assertIn('<html lang="en" dir="ltr" data-has-toc data-has-sidebar class="astro-x">', res)
+
+        # _rewrite_starlight_lang_select must safely handle non-ASCII / '<' in default_lang.
+        header = (
+            '<starlight-lang-select><select><option>x</option></select></starlight-lang-select>'
+            "<script>customElements.define('starlight-lang-select', class {});</script>"
+        )
+        rewritten_hdr = _rewrite_starlight_lang_select(
+            header, [SimpleNamespace(code="en", label="EN")], "ru</script>я"
+        )
+        self.assertIn("\\u003c/script>", rewritten_hdr)
 
 
 if __name__ == "__main__":
