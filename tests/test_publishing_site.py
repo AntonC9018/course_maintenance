@@ -1129,6 +1129,50 @@ class TestPlaygroundIntegration(unittest.TestCase):
         self.assertTrue((pub_pg / "player.css").is_file())
         self.assertTrue((pub_pg / "clang-trace-frontend.wasm").is_file())
 
+        import hashlib
+        from html.parser import HTMLParser
+        from urllib.parse import urlsplit
+
+        index_html = (pub_pg / "index.html").read_text(encoding="utf-8")
+        # Regression: non-raw f-string `\2` used to emit ASCII STX (\x02) instead of closing quotes.
+        self.assertNotIn("\x02", index_html)
+        for ch in index_html:
+            self.assertFalse(ord(ch) < 32 and ch not in "\n\r\t", f"control char {ord(ch):#x} in index.html")
+
+        class _AssetParser(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.stylesheets: list[str] = []
+                self.scripts: list[str] = []
+
+            def handle_starttag(self, tag, attrs):
+                attr_map = dict(attrs)
+                if tag == "link" and attr_map.get("rel") == "stylesheet" and "href" in attr_map:
+                    self.stylesheets.append(attr_map["href"])
+                elif tag == "script" and "src" in attr_map:
+                    self.scripts.append(attr_map["src"])
+
+        parsed = _AssetParser()
+        parsed.feed(index_html)
+        expected_hashes = {
+            name: hashlib.sha256((pub_pg / name).read_bytes()).hexdigest()[:8]
+            for name in ("player.css", "playground.css", "playground.js")
+        }
+        self.assertEqual(
+            parsed.stylesheets,
+            [
+                f"player.css?v={expected_hashes['player.css']}",
+                f"playground.css?v={expected_hashes['playground.css']}",
+            ],
+        )
+        self.assertEqual(
+            parsed.scripts,
+            [f"playground.js?v={expected_hashes['playground.js']}"],
+        )
+        for url in (*parsed.stylesheets, *parsed.scripts):
+            rel = urlsplit(url).path.lstrip("./")
+            self.assertTrue((pub_pg / rel).is_file(), f"emitted file missing for {url}")
+
     def test_playground_missing_file_rejected(self):
         from publishing.config import ConfigError, load_config
         (self.root / "visualizations/player/playground.js").unlink()
@@ -1218,6 +1262,105 @@ class TestPlaygroundIntegration(unittest.TestCase):
         self.assertIn('"Курс RU"', pg_html)
         self.assertIn('"Выберите тему"', pg_html)
         self.assertIn('id="playground-root"', pg_html)
+
+    def test_playground_write_then_header_injection_preserves_all_css_and_assets(self):
+        import hashlib
+        import shutil
+        from html.parser import HTMLParser
+        from types import SimpleNamespace
+        from urllib.parse import urlsplit
+        from publishing.site import run_site_build
+
+        # Match the real visualizations/player/playground.html structure verbatim.
+        real_pg_html = (
+            '<!doctype html>\n'
+            '<html lang="en" data-theme="dark">\n'
+            '<meta charset="utf-8">\n'
+            '<title>Playground</title>\n'
+            '<script>\nconst query = new URLSearchParams(location.search);\n</script>\n'
+            '<link rel="stylesheet" href="player.css">\n'
+            '<link rel="stylesheet" href="playground.css">\n'
+            '<script defer src="playground.js"></script>\n'
+            '<body>\n'
+            '  <div id="playground-root" class="pg-shell"></div>\n'
+            '</body>\n'
+            '</html>\n'
+        )
+        (self.root / "visualizations/player/playground.html").write_text(real_pg_html, encoding="utf-8")
+
+        en_page = (
+            '<!DOCTYPE html><html lang="en" dir="ltr" data-theme="dark" data-has-toc data-has-sidebar class="astro-g5ptsecz">'
+            '<head>'
+            '<link rel="shortcut icon" href="/favicon.svg" type="image/svg+xml"/>'
+            '<template id="theme-icons"><svg class="light"></svg><svg class="dark"></svg><svg class="auto"></svg></template>'
+            '<link rel="stylesheet" href="/_astro/common.456.css">'
+            '<script type="module" src="/_astro/page.789.js"></script>'
+            '</head>'
+            '<body>'
+            '<header class="header astro-yntsjkba"><div class="header astro-by6fddyj">'
+            '<a href="/en/" class="site-title"><span>Course EN</span></a>'
+            '<starlight-theme-select><label><span class="sr-only">Select theme</span>'
+            '<select><option value="dark">Dark</option></select></label></starlight-theme-select>'
+            '<starlight-lang-select><label><span class="sr-only">Select language</span>'
+            '<select><option value="/en/first/" selected>English</option></select></label></starlight-lang-select>'
+            '</div></header>'
+            '</body></html>'
+        )
+
+        def fake_npm_build(out_dir: Path):
+            shutil.copytree(out_dir / "public", out_dir / "dist", dirs_exist_ok=True)
+            (out_dir / "dist" / "en" / "first").mkdir(parents=True, exist_ok=True)
+            (out_dir / "dist" / "en" / "first" / "index.html").write_text(en_page, encoding="utf-8")
+            (out_dir / "dist" / "_astro").mkdir(parents=True, exist_ok=True)
+            (out_dir / "dist" / "_astro" / "common.456.css").write_text("header {}\n", encoding="utf-8")
+            (out_dir / "dist" / "_astro" / "page.789.js").write_text("export {};\n", encoding="utf-8")
+            return 0, "ok"
+
+        with mock.patch("publishing.site.run_npm_build", side_effect=fake_npm_build):
+            code = run_site_build(self.root, SimpleNamespace(out=str(self.out), check=False))
+        self.assertEqual(code, 0)
+
+        dist_pg = self.out / "dist" / "playground"
+        pg_html = (dist_pg / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn("\x02", pg_html)
+
+        class _Parser(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.stylesheets: list[str] = []
+                self.scripts: list[str] = []
+                self.worker_url: str | None = None
+
+            def handle_starttag(self, tag, attrs):
+                attr_map = dict(attrs)
+                if tag == "link" and attr_map.get("rel") == "stylesheet" and "href" in attr_map:
+                    self.stylesheets.append(attr_map["href"])
+                elif tag == "script" and "src" in attr_map:
+                    self.scripts.append(attr_map["src"])
+                elif tag == "div" and attr_map.get("id") == "playground-root":
+                    self.worker_url = attr_map.get("data-worker-url")
+
+        parsed = _Parser()
+        parsed.feed(pg_html)
+        hashes = {
+            name: hashlib.sha256((dist_pg / name).read_bytes()).hexdigest()[:8]
+            for name in ("player.css", "playground.css", "playground.js", "clang-worker.js")
+        }
+        # Starlight CSS loads first, followed by player.css and playground.css with matching hashes.
+        self.assertEqual(
+            parsed.stylesheets,
+            [
+                "/_astro/common.456.css",
+                f"player.css?v={hashes['player.css']}",
+                f"playground.css?v={hashes['playground.css']}",
+            ],
+        )
+        self.assertIn(f"playground.js?v={hashes['playground.js']}", parsed.scripts)
+        self.assertEqual(parsed.worker_url, f"./clang-worker.js?v={hashes['clang-worker.js']}")
+        for url in (*parsed.stylesheets, *parsed.scripts, parsed.worker_url):
+            path_part = urlsplit(url).path
+            target = (self.out / "dist" / path_part.lstrip("/")) if path_part.startswith("/") else (dist_pg / path_part.lstrip("./"))
+            self.assertTrue(target.is_file(), f"asset {url} did not resolve to an emitted file at {target}")
 
 
 if __name__ == "__main__":

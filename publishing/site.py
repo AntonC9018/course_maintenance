@@ -506,16 +506,33 @@ def write_site_project(out_dir: Path, files: dict[str, str], copy_list,
         pg_dest.mkdir(parents=True, exist_ok=True)
         pg_hashes = {
             name: hashlib.sha256((pg_src / name).read_bytes()).hexdigest()[:8]
-            for name in ("player.css", "playground.css", "playground.js")
+            for name in ("player.css", "playground.css", "playground.js", "clang-worker.js")
             if (pg_src / name).is_file()
         }
         for name in PLAYGROUND_REQUIRED_FILES:
             raw_bytes = (pg_src / name).read_bytes()
             if name == "playground.html":
                 html_text = raw_bytes.decode("utf-8")
-                for asset_name, digest in pg_hashes.items():
+                for asset_name in ("player.css", "playground.css", "playground.js"):
+                    digest = pg_hashes.get(asset_name)
+                    if not digest:
+                        continue
                     pattern = r'(href|src)=(["\'])(\./)?' + re.escape(asset_name) + r'(\?[^"\']*)?\2'
-                    html_text = re.sub(pattern, r'\1=\2\3' + asset_name + f'?v={digest}\2', html_text)
+                    html_text = re.sub(
+                        pattern,
+                        lambda m, a=asset_name, d=digest: (
+                            f"{m.group(1)}={m.group(2)}{m.group(3) or ''}{a}?v={d}{m.group(2)}"
+                        ),
+                        html_text,
+                    )
+                worker_digest = pg_hashes.get("clang-worker.js")
+                if worker_digest and "data-worker-url=" not in html_text:
+                    html_text = re.sub(
+                        r'(<div\b[^>]*\bid=(["\'])playground-root\2[^>]*)>',
+                        lambda m, d=worker_digest: f'{m.group(1)} data-worker-url="./clang-worker.js?v={d}">',
+                        html_text,
+                        count=1,
+                    )
                 (pg_dest / "index.html").write_text(html_text, encoding="utf-8")
             else:
                 (pg_dest / name).write_bytes(raw_bytes)
@@ -814,7 +831,10 @@ def inject_playground_site_header(dist_dir: Path, config) -> bool:
     )
     # Replace the inline query theme/lang script with StarlightThemeProvider + head snippets.
     injected_head = theme_provider_script + "\n" + "\n".join(head_snippets)
-    player_css_link = r'<link\s+rel="stylesheet"\s+href="(?:\./)?player\.css(?:\?[^"]*)?"\s*/?>'
+    player_css_link = (
+        r'<link\s+(?:rel=(["\'])stylesheet\1\s+href=(["\'])(?:\./)?player\.css(?:\?[^"\']*)?\2'
+        r'|href=(["\'])(?:\./)?player\.css(?:\?[^"\']*)?\3\s+rel=(["\'])stylesheet\4)\s*/?>'
+    )
     if "<script>" in pg_html and _re.search(player_css_link, pg_html):
         pg_html = _re.sub(
             rf"<script>.*?</script>\s*(?={player_css_link})",
@@ -823,13 +843,17 @@ def inject_playground_site_header(dist_dir: Path, config) -> bool:
             count=1,
             flags=_re.S,
         )
-    else:
+    elif _re.search(player_css_link, pg_html):
         pg_html = _re.sub(
             player_css_link,
             lambda m: injected_head + "\n" + m.group(0),
             pg_html,
             count=1,
         )
+    elif "</head>" in pg_html:
+        pg_html = pg_html.replace("</head>", injected_head + "\n</head>", 1)
+    elif "<body>" in pg_html:
+        pg_html = pg_html.replace("<body>", injected_head + "\n<body>", 1)
     # Inject the Starlight header right inside <body> before #playground-root.
     pg_html = pg_html.replace(
         "<body>",
