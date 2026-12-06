@@ -1355,6 +1355,9 @@ class TestPlaygroundIntegration(unittest.TestCase):
                 f"playground.css?v={hashes['playground.css']}",
             ],
         )
+        self.assertNotIn("const query = new URLSearchParams(location.search);\n</script>", pg_html)
+        self.assertEqual(pg_html.count("window.StarlightThemeProvider"), 1)
+        self.assertEqual(pg_html.count('<header class="header'), 1)
         self.assertIn(f"playground.js?v={hashes['playground.js']}", parsed.scripts)
         self.assertEqual(parsed.worker_url, f"./clang-worker.js?v={hashes['clang-worker.js']}")
         for url in (*parsed.stylesheets, *parsed.scripts, parsed.worker_url):
@@ -1470,6 +1473,70 @@ class TestPlaygroundIntegration(unittest.TestCase):
         )
         self.assertIn('<script>window.keep = 2;</script>', res2)
         self.assertIn('<link rel="stylesheet" href="/_astro/common.css">\n<link rel="stylesheet" href="player.css?v=deadbeef">', res2)
+
+    def test_rewrite_and_inject_handle_extra_attrs_comments_quotes_and_fallbacks(self):
+        from publishing.site import (
+            _inject_into_playground_html,
+            _playground_locale_sync_script,
+            _rewrite_playground_html,
+        )
+        # Comments, quoted '>' in attrs, non-div root, and data-worker-url text inside another attr.
+        tricky = (
+            '<!-- <div id="playground-root"></div> -->'
+            '<main id="playground-root" title="a>b data-worker-url=fake"></main>'
+        )
+        rewritten = _rewrite_playground_html(tricky, {}, "11223344")
+        self.assertIn('<!-- <div id="playground-root"></div> -->', rewritten)
+        self.assertIn(
+            '<main id="playground-root" title="a>b data-worker-url=fake" data-worker-url="./clang-worker.js?v=11223344"></main>',
+            rewritten,
+        )
+
+        # Extra attributes on player.css link still place Starlight CSS first and replace bootstrap script.
+        extra_attr_html = (
+            '<!doctype html><html lang="en">'
+            '<script>const q = new URLSearchParams(location.search);</script>\n'
+            '<link rel="stylesheet" href="player.css?v=1" crossorigin>\n'
+            '<link rel="stylesheet" href="playground.css?v=2">\n'
+            '<body></body></html>'
+        )
+        injected = _inject_into_playground_html(
+            extra_attr_html,
+            html_class_attr='',
+            injected_head='<link rel="stylesheet" href="/_astro/common.css">',
+            header_html='<header></header>',
+            locale_sync_script='',
+        )
+        self.assertNotIn("URLSearchParams", injected)
+        self.assertLess(
+            injected.index('/_astro/common.css'),
+            injected.index('player.css?v=1'),
+        )
+
+        # Fallback without player.css still inserts Starlight CSS before playground.css.
+        no_player_css = (
+            '<!doctype html><html lang="en">'
+            '<link rel="stylesheet" href="playground.css?v=2">\n'
+            '<body></body></html>'
+        )
+        fallback = _inject_into_playground_html(
+            no_player_css,
+            html_class_attr='',
+            injected_head='<link rel="stylesheet" href="/_astro/common.css">',
+            header_html='<header></header>',
+            locale_sync_script='',
+        )
+        self.assertLess(
+            fallback.index('/_astro/common.css'),
+            fallback.index('playground.css?v=2'),
+        )
+
+        # Locale sync script escapes '<' so '</script>' in labels cannot break inline script.
+        script = _playground_locale_sync_script(
+            {"en": {"titleText": "A </script> B"}}, "en"
+        )
+        self.assertNotIn("A </script> B", script)
+        self.assertIn("\\u003c/script>", script)
 
 
 if __name__ == "__main__":

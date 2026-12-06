@@ -46,6 +46,7 @@ No Mermaid client JS is shipped and no SVGs are committed (DIAG-3).
 from __future__ import annotations
 
 import html
+from html.parser import HTMLParser
 import json
 import re
 import shutil
@@ -517,18 +518,68 @@ def write_site_project(out_dir: Path, files: dict[str, str], copy_list,
 
 _PLAYGROUND_VERSIONED_ASSETS = ("player.css", "playground.css", "playground.js")
 _PLAYGROUND_WORKER_ASSET = "clang-worker.js"
-_PLAYER_CSS_LINK_RE = re.compile(
-    r'<link\s+(?:rel=(["\'])stylesheet\1\s+href=(["\'])(?:\./)?player\.css(?:\?[^"\']*)?\2'
-    r'|href=(["\'])(?:\./)?player\.css(?:\?[^"\']*)?\3\s+rel=(["\'])stylesheet\4)\s*/?>'
+_PLAYER_CSS_HREF_RE = re.compile(r"^(?:\./)?player\.css(?:\?.*)?$", re.IGNORECASE)
+_HTML_ATTR_TOKEN_RE = re.compile(
+    r'([A-Za-z_:][A-Za-z0-9_.:-]*)(?:\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s"\'=<>`]+))?'
 )
 
 
-_DATA_WORKER_URL_ATTR_RE = re.compile(
-    r'(?<![A-Za-z0-9_-])data-worker-url=(?:"[^"]*"|\'[^\']*\'|[^\s>]+)'
-)
-_PLAYGROUND_ROOT_DIV_RE = re.compile(
-    r'(<div\b[^>]*?(?<![A-Za-z0-9_-])id=(["\'])playground-root\2[^>]*?)(\s*/?)>'
-)
+def _find_start_tags(
+    html_text: str,
+    predicate,
+) -> list[tuple[str, list[tuple[str, str | None]], int, int, str]]:
+    """Return ``(tag, attrs, start, end, raw)`` for matching start tags, skipping HTML comments."""
+    line_starts = [0]
+    for line in html_text.splitlines(keepends=True):
+        line_starts.append(line_starts[-1] + len(line))
+    matches: list[tuple[str, list[tuple[str, str | None]], int, int, str]] = []
+
+    class _Finder(HTMLParser):
+        def _record(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            raw = self.get_starttag_text()
+            if raw is None or not predicate(tag, attrs):
+                return
+            line, col = self.getpos()
+            start = line_starts[line - 1] + col
+            matches.append((tag, attrs, start, start + len(raw), raw))
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            self._record(tag, attrs)
+
+        def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            self._record(tag, attrs)
+
+    parser = _Finder(convert_charrefs=True)
+    parser.feed(html_text)
+    parser.close()
+    return matches
+
+
+def _set_start_tag_attr(raw_tag: str, attr_name: str, attr_value: str) -> str:
+    """Insert or replace ``attr_name`` in a single start tag without matching inside quoted values."""
+    name_match = re.match(r"^<\s*[A-Za-z][A-Za-z0-9:_-]*", raw_tag)
+    if name_match is None:
+        return raw_tag
+    close_match = re.search(r"(\s*/?)>$", raw_tag)
+    if close_match is None:
+        return raw_tag
+    prefix = raw_tag[: name_match.end()]
+    attrs_slice = raw_tag[name_match.end() : close_match.start()]
+    closing = close_match.group(1) + ">"
+    replacement = f'{attr_name}="{attr_value}"'
+    replaced = False
+
+    def _replace_attr(match: re.Match[str]) -> str:
+        nonlocal replaced
+        if not replaced and match.group(1).lower() == attr_name.lower():
+            replaced = True
+            return replacement
+        return match.group(0)
+
+    updated_attrs = _HTML_ATTR_TOKEN_RE.sub(_replace_attr, attrs_slice)
+    if replaced:
+        return f"{prefix}{updated_attrs}{closing}"
+    return f"{prefix}{attrs_slice} {replacement}{closing}"
 
 
 def _rewrite_playground_html(
@@ -539,17 +590,16 @@ def _rewrite_playground_html(
     """Cache-bust playground CSS/JS references and inject a versioned worker URL."""
     html_text = version_html_asset_urls(html_text, asset_hashes)
     if worker_digest:
-        worker_attr = f'data-worker-url="./{_PLAYGROUND_WORKER_ASSET}?v={worker_digest}"'
-
-        def _set_worker_url(match: re.Match[str]) -> str:
-            opening, closing = match.group(1), match.group(3)
-            if _DATA_WORKER_URL_ATTR_RE.search(opening):
-                updated = _DATA_WORKER_URL_ATTR_RE.sub(
-                    lambda _a: worker_attr, opening, count=1)
-                return f"{updated}{closing}>"
-            return f"{opening} {worker_attr}{closing}>"
-
-        html_text = _PLAYGROUND_ROOT_DIV_RE.sub(_set_worker_url, html_text, count=1)
+        roots = _find_start_tags(
+            html_text,
+            lambda _tag, attrs: dict(attrs).get("id") == "playground-root",
+        )
+        if roots:
+            _tag, _attrs, start, end, raw = roots[0]
+            updated = _set_start_tag_attr(
+                raw, "data-worker-url", f"./{_PLAYGROUND_WORKER_ASSET}?v={worker_digest}"
+            )
+            html_text = html_text[:start] + updated + html_text[end:]
     return html_text
 
 
@@ -569,8 +619,19 @@ def _copy_playground_files(pg, course_repo: Path, public: Path) -> None:
     worker_digest = short_bytes_hash(file_bytes[_PLAYGROUND_WORKER_ASSET])
     for name, raw_bytes in file_bytes.items():
         if name == "playground.html":
-            rewritten = _rewrite_playground_html(
-                raw_bytes.decode("utf-8"), asset_hashes, worker_digest)
+            source_html = raw_bytes.decode("utf-8")
+            rewritten = _rewrite_playground_html(source_html, asset_hashes, worker_digest)
+            for asset_name, digest in asset_hashes.items():
+                if asset_name in source_html and f"{asset_name}?v={digest}" not in rewritten:
+                    print(
+                        f"warning: playground asset {asset_name!r} was not versioned in index.html",
+                        file=sys.stderr,
+                    )
+            if "playground-root" in source_html and f"./{_PLAYGROUND_WORKER_ASSET}?v={worker_digest}" not in rewritten:
+                print(
+                    "warning: playground worker URL was not versioned on #playground-root",
+                    file=sys.stderr,
+                )
             (pg_dest / "index.html").write_text(rewritten, encoding="utf-8")
         else:
             (pg_dest / name).write_bytes(raw_bytes)
@@ -757,11 +818,13 @@ def _playground_theme_provider_script() -> str:
 
 
 def _playground_locale_sync_script(locales_data: dict[str, dict], default_lang: str) -> str:
+    safe_locales = json.dumps(locales_data, ensure_ascii=False).replace("<", "\\u003c")
+    safe_default = json.dumps(default_lang).replace("<", "\\u003c")
     return (
         "<script>\n"
         "(() => {\n"
-        f"  const LOCALES = {json.dumps(locales_data, ensure_ascii=False)};\n"
-        f"  const DEFAULT_LANG = {json.dumps(default_lang)};\n"
+        f"  const LOCALES = {safe_locales};\n"
+        f"  const DEFAULT_LANG = {safe_default};\n"
         "  function syncHeaderLocale() {\n"
         "    const lang = document.documentElement.lang in LOCALES ? document.documentElement.lang : DEFAULT_LANG;\n"
         "    const info = LOCALES[lang] || LOCALES[DEFAULT_LANG];\n"
@@ -820,6 +883,20 @@ def _playground_locale_sync_script(locales_data: dict[str, dict], default_lang: 
     )
 
 
+def _is_stylesheet_link(tag: str, attrs: list[tuple[str, str | None]]) -> bool:
+    if tag != "link":
+        return False
+    rel = (dict(attrs).get("rel") or "").lower().split()
+    return "stylesheet" in rel
+
+
+def _is_player_css_link(tag: str, attrs: list[tuple[str, str | None]]) -> bool:
+    if not _is_stylesheet_link(tag, attrs):
+        return False
+    href = dict(attrs).get("href") or ""
+    return _PLAYER_CSS_HREF_RE.match(href) is not None
+
+
 def _inject_into_playground_html(
     pg_html: str,
     *,
@@ -839,10 +916,11 @@ def _inject_into_playground_html(
         pg_html,
         count=1,
     )
-    player_css_match = _PLAYER_CSS_LINK_RE.search(pg_html)
-    if player_css_match is not None:
-        before = pg_html[: player_css_match.start()]
-        after = pg_html[player_css_match.start() :]
+    player_css_links = _find_start_tags(pg_html, _is_player_css_link)
+    if player_css_links:
+        link_start = player_css_links[0][2]
+        before = pg_html[:link_start]
+        after = pg_html[link_start:]
         trailing_script = re.search(
             r"<script>(?:(?!</script>).)*</script>\s*$",
             before,
@@ -855,21 +933,38 @@ def _inject_into_playground_html(
             pg_html = before[: trailing_script.start()] + injected_head + "\n" + after
         else:
             pg_html = before + injected_head + "\n" + after
-    elif "</head>" in pg_html:
-        pg_html = pg_html.replace("</head>", injected_head + "\n</head>", 1)
-    elif re.search(r"<body\b[^>]*>", pg_html):
-        pg_html = re.sub(
-            r"<body\b[^>]*>",
-            lambda m: injected_head + "\n" + m.group(0),
-            pg_html,
-            count=1,
+    else:
+        print(
+            "warning: player.css link not found in playground HTML; using fallback head injection",
+            file=sys.stderr,
         )
-    return re.sub(
-        r"<body\b[^>]*>",
-        lambda m: m.group(0) + "\n  " + header_html + "\n  " + locale_sync_script,
-        pg_html,
-        count=1,
-    )
+        # Keep Starlight CSS before any playground stylesheet or script so cascade order holds.
+        fallback_targets = _find_start_tags(
+            pg_html,
+            lambda tag, attrs: _is_stylesheet_link(tag, attrs) or tag == "script",
+        )
+        if fallback_targets:
+            pos = fallback_targets[0][2]
+            pg_html = pg_html[:pos] + injected_head + "\n" + pg_html[pos:]
+        elif "</head>" in pg_html:
+            pg_html = pg_html.replace("</head>", injected_head + "\n</head>", 1)
+        else:
+            bodies = _find_start_tags(pg_html, lambda tag, _attrs: tag == "body")
+            if bodies:
+                pos = bodies[0][2]
+                pg_html = pg_html[:pos] + injected_head + "\n" + pg_html[pos:]
+    bodies = _find_start_tags(pg_html, lambda tag, _attrs: tag == "body")
+    if bodies:
+        body_end = bodies[0][3]
+        pg_html = (
+            pg_html[:body_end]
+            + "\n  "
+            + header_html
+            + "\n  "
+            + locale_sync_script
+            + pg_html[body_end:]
+        )
+    return pg_html
 
 
 def inject_playground_site_header(dist_dir: Path, config) -> bool:
