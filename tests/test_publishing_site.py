@@ -1538,6 +1538,74 @@ class TestPlaygroundIntegration(unittest.TestCase):
         self.assertNotIn("A </script> B", script)
         self.assertIn("\\u003c/script>", script)
 
+    def test_html_parser_offsets_unquoted_attrs_comments_and_head_boundaries(self):
+        from types import SimpleNamespace
+        from publishing.site import (
+            _inject_into_playground_html,
+            _rewrite_playground_html,
+            _rewrite_starlight_lang_select,
+        )
+        # Non-LF line breaks (\r, \f, \u2028) mixed with \n must not shift tag offsets.
+        mixed_nl = (
+            "<!doctype html>\r\n"
+            "<!--\rform\ffeed\u2028sep-->\n"
+            '<html lang="en" class="pg-custom">\n'
+            '<head><title>PG</title></head>\n'
+            '<body><div id="playground-root" data-worker-url=./clang-worker.js?v=old data-base=/app/></div>'
+            '<script defer src="playground.js"></script></body></html>'
+        )
+        rewritten = _rewrite_playground_html(mixed_nl, {"playground.js": "abcdef01"}, "deadbeef")
+        self.assertIn(
+            '<div id="playground-root" data-worker-url="./clang-worker.js?v=deadbeef" data-base=/app/></div>',
+            rewritten,
+        )
+        self.assertIn('<script defer src="playground.js?v=abcdef01"></script>', rewritten)
+
+        # Missing player.css when <script> lives in <body> must still inject into <head>,
+        # and merge Starlight classes into existing <html class="..."> without duplicate class attrs.
+        injected = _inject_into_playground_html(
+            rewritten,
+            html_class_attr=' class="astro-g5ptsecz"',
+            injected_head='<link rel="stylesheet" href="/_astro/common.css">',
+            header_html='<header class="h"></header>',
+            locale_sync_script='<script>sync()</script>',
+        )
+        self.assertIn('class="pg-custom astro-g5ptsecz"', injected)
+        self.assertEqual(injected.split("<head>")[0].count("class="), 1)
+        self.assertLess(injected.index("/_astro/common.css"), injected.index("</head>"))
+        self.assertLess(injected.index("</head>"), injected.index('<header class="h"></header>'))
+
+        # Commented <script> with URLSearchParams before an unrelated <script> must not swallow it;
+        # commented <html> must not be mutated.
+        commented = (
+            '<!-- <html> -->\n'
+            '<!doctype html><html lang="en"><head>'
+            '<!-- <script>const q = new URLSearchParams(location.search); -->\n'
+            '<script>window.keep = 1;</script>\n'
+            '<link rel="stylesheet" href="player.css?v=1">'
+            '</head><body></body></html>'
+        )
+        res = _inject_into_playground_html(
+            commented,
+            html_class_attr=' class="astro-x"',
+            injected_head='<link rel="stylesheet" href="/_astro/common.css">',
+            header_html='<header></header>',
+            locale_sync_script='',
+        )
+        self.assertIn('<!-- <html> -->', res)
+        self.assertIn('<script>window.keep = 1;</script>', res)
+        self.assertIn('<html lang="en" dir="ltr" data-has-toc data-has-sidebar class="astro-x">', res)
+
+        # _rewrite_starlight_lang_select must safely handle non-ASCII / '<' in default_lang.
+        header = (
+            '<starlight-lang-select><select><option>x</option></select></starlight-lang-select>'
+            "<script>customElements.define('starlight-lang-select', class {});</script>"
+        )
+        rewritten_hdr = _rewrite_starlight_lang_select(
+            header, [SimpleNamespace(code="en", label="EN")], "ru</script>я"
+        )
+        self.assertIn("\\u003c/script>", rewritten_hdr)
+
 
 if __name__ == "__main__":
     unittest.main()

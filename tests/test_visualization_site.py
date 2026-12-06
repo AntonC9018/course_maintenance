@@ -229,6 +229,23 @@ class SiteAssetsTest(unittest.TestCase):
                 f"<script src='app.js?v={digest}'></script>"
                 '<a data-href="app.js">keep</a>',
             )
+            # Comments, script literals, other attr values, and namespaced attrs stay untouched;
+            # case-insensitive / padded attrs and #fragments are handled cleanly.
+            tricky = (
+                '<!-- <link rel="stylesheet" href="player.css"> -->'
+                '<script>const s = \'src="app.js"\';</script>'
+                '<div title=\'href="player.css"\'></div>'
+                '<use xlink:href="player.css"></use>'
+                '<link rel="stylesheet" HREF = "player.css#top">'
+            )
+            tricky_out = version_html_asset_urls(
+                tricky, {'player.css': '11223344', 'app.js': digest}
+            )
+            self.assertIn('<!-- <link rel="stylesheet" href="player.css"> -->', tricky_out)
+            self.assertIn("const s = 'src=\"app.js\"';", tricky_out)
+            self.assertIn('<div title=\'href="player.css"\'></div>', tricky_out)
+            self.assertIn('<use xlink:href="player.css"></use>', tricky_out)
+            self.assertIn('<link rel="stylesheet" HREF="player.css?v=11223344#top">', tricky_out)
 
 
 FAKE_TRACER = '''import json, sys

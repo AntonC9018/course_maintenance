@@ -58,9 +58,12 @@ from pathlib import Path
 from .options import PLAYGROUND_REQUIRED_FILES
 from .seo import derive_description, robots_txt, verification_files
 from .site_assets import (
+    _lf_line_starts,
     copy_site_assets,
+    find_start_tags,
     head_entries,
     head_js,
+    set_start_tag_attr,
     short_bytes_hash,
     version_html_asset_urls,
 )
@@ -519,67 +522,6 @@ def write_site_project(out_dir: Path, files: dict[str, str], copy_list,
 _PLAYGROUND_VERSIONED_ASSETS = ("player.css", "playground.css", "playground.js")
 _PLAYGROUND_WORKER_ASSET = "clang-worker.js"
 _PLAYER_CSS_HREF_RE = re.compile(r"^(?:\./)?player\.css(?:\?.*)?$", re.IGNORECASE)
-_HTML_ATTR_TOKEN_RE = re.compile(
-    r'([A-Za-z_:][A-Za-z0-9_.:-]*)(?:\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s"\'=<>`]+))?'
-)
-
-
-def _find_start_tags(
-    html_text: str,
-    predicate,
-) -> list[tuple[str, list[tuple[str, str | None]], int, int, str]]:
-    """Return ``(tag, attrs, start, end, raw)`` for matching start tags, skipping HTML comments."""
-    line_starts = [0]
-    for line in html_text.splitlines(keepends=True):
-        line_starts.append(line_starts[-1] + len(line))
-    matches: list[tuple[str, list[tuple[str, str | None]], int, int, str]] = []
-
-    class _Finder(HTMLParser):
-        def _record(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-            raw = self.get_starttag_text()
-            if raw is None or not predicate(tag, attrs):
-                return
-            line, col = self.getpos()
-            start = line_starts[line - 1] + col
-            matches.append((tag, attrs, start, start + len(raw), raw))
-
-        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-            self._record(tag, attrs)
-
-        def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-            self._record(tag, attrs)
-
-    parser = _Finder(convert_charrefs=True)
-    parser.feed(html_text)
-    parser.close()
-    return matches
-
-
-def _set_start_tag_attr(raw_tag: str, attr_name: str, attr_value: str) -> str:
-    """Insert or replace ``attr_name`` in a single start tag without matching inside quoted values."""
-    name_match = re.match(r"^<\s*[A-Za-z][A-Za-z0-9:_-]*", raw_tag)
-    if name_match is None:
-        return raw_tag
-    close_match = re.search(r"(\s*/?)>$", raw_tag)
-    if close_match is None:
-        return raw_tag
-    prefix = raw_tag[: name_match.end()]
-    attrs_slice = raw_tag[name_match.end() : close_match.start()]
-    closing = close_match.group(1) + ">"
-    replacement = f'{attr_name}="{attr_value}"'
-    replaced = False
-
-    def _replace_attr(match: re.Match[str]) -> str:
-        nonlocal replaced
-        if not replaced and match.group(1).lower() == attr_name.lower():
-            replaced = True
-            return replacement
-        return match.group(0)
-
-    updated_attrs = _HTML_ATTR_TOKEN_RE.sub(_replace_attr, attrs_slice)
-    if replaced:
-        return f"{prefix}{updated_attrs}{closing}"
-    return f"{prefix}{attrs_slice} {replacement}{closing}"
 
 
 def _rewrite_playground_html(
@@ -590,16 +532,19 @@ def _rewrite_playground_html(
     """Cache-bust playground CSS/JS references and inject a versioned worker URL."""
     html_text = version_html_asset_urls(html_text, asset_hashes)
     if worker_digest:
-        roots = _find_start_tags(
+        roots = find_start_tags(
             html_text,
             lambda _tag, attrs: dict(attrs).get("id") == "playground-root",
         )
         if roots:
-            _tag, _attrs, start, end, raw = roots[0]
-            updated = _set_start_tag_attr(
-                raw, "data-worker-url", f"./{_PLAYGROUND_WORKER_ASSET}?v={worker_digest}"
+            root = roots[0]
+            updated = set_start_tag_attr(
+                root.raw,
+                "data-worker-url",
+                f"./{_PLAYGROUND_WORKER_ASSET}?v={worker_digest}",
+                self_closing=root.self_closing,
             )
-            html_text = html_text[:start] + updated + html_text[end:]
+            html_text = html_text[: root.start] + updated + html_text[root.end :]
     return html_text
 
 
@@ -755,12 +700,13 @@ def _rewrite_starlight_lang_select(header_html: str, languages, default_lang: st
         header_html,
         flags=re.S,
     )
+    safe_default = json.dumps(default_lang).replace("<", "\\u003c")
     in_place_script = (
         '<script type="module">'
         "customElements.define('starlight-lang-select',class extends HTMLElement{"
         "constructor(){super();const s=this.querySelector('select');"
         "if(s){s.value=document.documentElement.lang||"
-        + json.dumps(default_lang)
+        + safe_default
         + ";s.addEventListener('change',e=>{"
         "if(e.currentTarget instanceof HTMLSelectElement){"
         "document.documentElement.lang=e.currentTarget.value;"
@@ -769,7 +715,7 @@ def _rewrite_starlight_lang_select(header_html: str, languages, default_lang: st
     )
     return re.sub(
         r"<script\b[^>]*>[^<]*customElements\.define\([`'\" ]starlight-lang-select[`'\" ][^<]*</script>",
-        in_place_script,
+        lambda _m: in_place_script,
         header_html,
     )
 
@@ -897,6 +843,76 @@ def _is_player_css_link(tag: str, attrs: list[tuple[str, str | None]]) -> bool:
     return _PLAYER_CSS_HREF_RE.match(href) is not None
 
 
+def _find_trailing_inline_script(before: str) -> tuple[int, int, str] | None:
+    """Return ``(start, end, body)`` of an inline ``<script>`` sitting at the very end of ``before``."""
+    line_starts = _lf_line_starts(before)
+    scripts: list[tuple[int, int, str]] = []
+
+    class _ScriptScanner(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=False)
+            self._open_start: int | None = None
+            self._body_start: int | None = None
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            if tag != "script":
+                return
+            if any(k.lower() == "src" for k, _v in attrs):
+                self._open_start = None
+                self._body_start = None
+                return
+            raw = self.get_starttag_text() or ""
+            line, col = self.getpos()
+            start = line_starts[line - 1] + col
+            self._open_start = start
+            self._body_start = start + len(raw)
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag != "script" or self._open_start is None or self._body_start is None:
+                return
+            line, col = self.getpos()
+            end_start = line_starts[line - 1] + col
+            close_gt = before.find(">", end_start)
+            if close_gt == -1:
+                return
+            scripts.append((self._open_start, close_gt + 1, before[self._body_start : end_start]))
+            self._open_start = None
+            self._body_start = None
+
+    scanner = _ScriptScanner()
+    scanner.feed(before)
+    scanner.close()
+    if not scripts:
+        return None
+    start, end, body = scripts[-1]
+    return (start, end, body) if before[end:].strip() == "" else None
+
+
+def _find_head_limit(pg_html: str) -> int | None:
+    """Return offset of the first real ``</head>`` end tag, else the first real ``<body>`` start tag."""
+    line_starts = _lf_line_starts(pg_html)
+    head_end: int | None = None
+    body_start: int | None = None
+
+    class _BoundaryFinder(HTMLParser):
+        def handle_endtag(self, tag: str) -> None:
+            nonlocal head_end
+            if tag == "head" and head_end is None:
+                line, col = self.getpos()
+                head_end = line_starts[line - 1] + col
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            nonlocal body_start
+            if tag == "body" and body_start is None:
+                line, col = self.getpos()
+                body_start = line_starts[line - 1] + col
+
+    finder = _BoundaryFinder(convert_charrefs=False)
+    finder.feed(pg_html)
+    finder.close()
+    return head_end if head_end is not None else body_start
+
+
 def _inject_into_playground_html(
     pg_html: str,
     *,
@@ -906,31 +922,35 @@ def _inject_into_playground_html(
     locale_sync_script: str,
 ) -> str:
     """Splice Starlight layout attributes, head assets, and header into playground HTML."""
-    pg_html = re.sub(
-        r"<html\b([^>]*)>",
-        lambda m: (
-            f'<html{m.group(1)} dir="ltr" data-has-toc data-has-sidebar{html_class_attr}>'
-            if "data-has-sidebar" not in m.group(1)
-            else m.group(0)
-        ),
-        pg_html,
-        count=1,
-    )
-    player_css_links = _find_start_tags(pg_html, _is_player_css_link)
+    html_tags = find_start_tags(pg_html, lambda tag, _attrs: tag == "html")
+    if html_tags:
+        html_tag = html_tags[0]
+        attr_map = {k.lower(): v for k, v in html_tag.attrs}
+        if "data-has-sidebar" not in attr_map:
+            updated = html_tag.raw
+            if "dir" not in attr_map:
+                updated = set_start_tag_attr(updated, "dir", "ltr", self_closing=html_tag.self_closing)
+            if "data-has-toc" not in attr_map:
+                updated = set_start_tag_attr(updated, "data-has-toc", None, self_closing=html_tag.self_closing)
+            updated = set_start_tag_attr(updated, "data-has-sidebar", None, self_closing=html_tag.self_closing)
+            cls_match = re.search(r'class="([^"]*)"', html_class_attr)
+            if cls_match and cls_match.group(1):
+                extra_classes = cls_match.group(1).split()
+                existing_classes = (attr_map.get("class") or "").split()
+                merged = existing_classes + [c for c in extra_classes if c not in existing_classes]
+                updated = set_start_tag_attr(updated, "class", " ".join(merged), self_closing=html_tag.self_closing)
+            pg_html = pg_html[: html_tag.start] + updated + pg_html[html_tag.end :]
+    player_css_links = find_start_tags(pg_html, _is_player_css_link)
     if player_css_links:
-        link_start = player_css_links[0][2]
+        link_start = player_css_links[0].start
         before = pg_html[:link_start]
         after = pg_html[link_start:]
-        trailing_script = re.search(
-            r"<script>(?:(?!</script>).)*</script>\s*$",
-            before,
-            flags=re.S,
-        )
+        trailing_script = _find_trailing_inline_script(before)
         if trailing_script is not None and (
-            "URLSearchParams" in trailing_script.group(0)
-            or "dataset.theme" in trailing_script.group(0)
+            "URLSearchParams" in trailing_script[2]
+            or "dataset.theme" in trailing_script[2]
         ):
-            pg_html = before[: trailing_script.start()] + injected_head + "\n" + after
+            pg_html = before[: trailing_script[0]] + injected_head + "\n" + after
         else:
             pg_html = before + injected_head + "\n" + after
     else:
@@ -938,24 +958,25 @@ def _inject_into_playground_html(
             "warning: player.css link not found in playground HTML; using fallback head injection",
             file=sys.stderr,
         )
-        # Keep Starlight CSS before any playground stylesheet or script so cascade order holds.
-        fallback_targets = _find_start_tags(
-            pg_html,
-            lambda tag, attrs: _is_stylesheet_link(tag, attrs) or tag == "script",
-        )
+        head_limit = _find_head_limit(pg_html)
+        limit = head_limit if head_limit is not None else len(pg_html)
+        # Keep Starlight CSS in <head> and before any head stylesheet/script so cascade order holds.
+        fallback_targets = [
+            t
+            for t in find_start_tags(
+                pg_html,
+                lambda tag, attrs: _is_stylesheet_link(tag, attrs) or tag == "script",
+            )
+            if t.start < limit
+        ]
         if fallback_targets:
-            pos = fallback_targets[0][2]
+            pos = fallback_targets[0].start
             pg_html = pg_html[:pos] + injected_head + "\n" + pg_html[pos:]
-        elif "</head>" in pg_html:
-            pg_html = pg_html.replace("</head>", injected_head + "\n</head>", 1)
-        else:
-            bodies = _find_start_tags(pg_html, lambda tag, _attrs: tag == "body")
-            if bodies:
-                pos = bodies[0][2]
-                pg_html = pg_html[:pos] + injected_head + "\n" + pg_html[pos:]
-    bodies = _find_start_tags(pg_html, lambda tag, _attrs: tag == "body")
+        elif head_limit is not None:
+            pg_html = pg_html[:head_limit] + injected_head + "\n" + pg_html[head_limit:]
+    bodies = find_start_tags(pg_html, lambda tag, _attrs: tag == "body")
     if bodies:
-        body_end = bodies[0][3]
+        body_end = bodies[0].end
         pg_html = (
             pg_html[:body_end]
             + "\n  "
