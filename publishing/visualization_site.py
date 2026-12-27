@@ -18,6 +18,14 @@ LINK_LABELS = {
     'en': '▶ Step through this example on the course site',
     'ru': '▶ Пошаговое выполнение на сайте курса',
 }
+STANDALONE_LINK_LABELS = {
+    'en': '▶ Open interactive visualization on the course site',
+    'ru': '▶ Открыть интерактивную визуализацию на сайте курса',
+}
+STANDALONE_TITLED_SUFFIX = {
+    'en': 'interactive visualization on the course site',
+    'ru': 'интерактивная визуализация на сайте курса',
+}
 DECOY_BODIES = {
     'en': 'This example does not compile, so there is no execution trace.',
     'ru': 'Этот пример не компилируется, поэтому трассировки выполнения нет.',
@@ -112,6 +120,17 @@ def link_label(language: str, template: str | None = None, labels=None) -> str:
     return configured.get(language) or LINK_LABELS.get(language, LINK_LABELS['en'])
 
 
+def standalone_link_label(language: str, title: str | None = None, labels=None) -> str:
+    """The GitHub fallback link label for a standalone interactive visualization."""
+    configured = (labels or {}).get('standalone', {}).get(language)
+    if configured:
+        return f'{configured}: {title}' if title else configured
+    if title:
+        suffix = STANDALONE_TITLED_SUFFIX.get(language, STANDALONE_TITLED_SUFFIX['en'])
+        return f'▶ {title} ({suffix})'
+    return STANDALONE_LINK_LABELS.get(language, STANDALONE_LINK_LABELS['en'])
+
+
 def link_body(language: str, page_url: str, anchor: str | None, label: str | None = None) -> str:
     label = label or link_label(language)
     target = page_url + (f'#{anchor}' if anchor else '')
@@ -126,11 +145,15 @@ def decoy_body(language: str, *, unsupported: bool = False) -> str:
 def with_site_links(text: str, language: str, page_url: str, labels=None) -> str:
     """Rewrite every tag body to its link (or decoy notice); the rest of the text is untouched.
 
-    ``labels`` maps a template override to per-language link labels.
+    ``labels`` maps a template override (or ``'standalone'``) to per-language link labels.
     """
     anchors = heading_anchors(text)
     for tag in reversed(scan_document(text).tags):
-        if 'decoy' in tag.flags:
+        if tag.is_standalone:
+            anchor = next((slug for offset, slug in reversed(anchors) if offset < tag.start), None)
+            label = standalone_link_label(language, tag.title, labels)
+            body = link_body(language, page_url, anchor, label)
+        elif 'decoy' in tag.flags:
             body = decoy_body(language, unsupported='unsupported' in tag.flags)
         else:
             anchor = next((slug for offset, slug in reversed(anchors) if offset < tag.start), None)
@@ -147,14 +170,22 @@ def player(trace: str) -> str:
     return f'<div class="course-visualization"><script type="application/json">{data}</script></div>'
 
 
-def with_players(text: str, load) -> tuple[str, list[Tag]]:
-    """Replace each tag with its player; ``load(tag)`` returns its trace or None.
+def with_players(text: str, load=None, *, render_standalone=None) -> tuple[str, list[Tag]]:
+    """Replace each tag with its player; ``load(tag)`` returns a trace or None.
 
-    Returns the projected text and the tags that have no trace.
+    For standalone tags, ``render_standalone(tag)`` returns the raw-HTML embed line
+    or None. Returns the projected text and any tags that could not be rendered.
     """
     missing = []
     for tag in reversed(scan_document(text).tags):
-        trace = load(tag)
+        if tag.is_standalone:
+            rendered = render_standalone(tag) if render_standalone is not None else None
+            if rendered is None:
+                missing.append(tag)
+                continue
+            text = text[:tag.start] + rendered + text[tag.end:]
+            continue
+        trace = load(tag) if load is not None else None
         if trace is None:
             missing.append(tag)
             continue
@@ -163,7 +194,7 @@ def with_players(text: str, load) -> tuple[str, list[Tag]]:
 
 
 def broken_site_links(repo, config, pages_url: str, dist) -> list[str]:
-    """Tag links whose page or heading id is missing from the built site.
+    """Tag links whose page, heading id, or standalone scene file is missing from the built site.
 
     The anchors are computed, not rendered, so this checks them against
     the renderer's own output after a real build.
@@ -175,12 +206,21 @@ def broken_site_links(repo, config, pages_url: str, dist) -> list[str]:
     prefix = pages_url.rstrip('/') + '/'
     link = re.compile(r'\]\((' + re.escape(prefix) + r'[^)#\s]*)(?:#([^)\s]+))?\)')
     errors = []
-    ids: dict[Path, set[str]] = {}
-    for path in markdown_files(repo, config.visualizations):
+    ids: dict[Path, set[str] | None] = {}
+    scenes_route = config.visualizations.scenes_route.strip('/')
+    exclude = tuple(getattr(config, 'exclude', ()) or ())
+    for path in markdown_files(repo, config.visualizations, exclude=exclude):
         text = path.read_text(encoding='utf-8')
         for tag in scan_document(text).tags:
-            if 'decoy' in tag.flags:
+            if not tag.is_standalone and 'decoy' in tag.flags:
                 continue
+            where = f'{path.relative_to(repo)}:{tag.line}: [VIS]'
+            if tag.is_standalone and config.visualizations.scenes is not None and tag.src is not None:
+                built_scene = Path(dist) / Path(*scenes_route.split('/')) / Path(*tag.src.split('/'))
+                if not built_scene.is_file():
+                    errors.append(
+                        f'{where} built site is missing standalone scene: {scenes_route}/{tag.src}'
+                    )
             found = link.search(text, tag.body_start, tag.body_end)
             if found is None:
                 continue  # publishing check reports missing links
@@ -188,7 +228,6 @@ def broken_site_links(repo, config, pages_url: str, dist) -> list[str]:
             if page not in ids:
                 ids[page] = (set(re.findall(r'\bid="([^"]+)"', page.read_text(encoding='utf-8')))
                              if page.is_file() else None)
-            where = f'{path.relative_to(repo)}:{tag.line}: [VIS]'
             if ids[page] is None:
                 errors.append(f'{where} site link points to a missing page: {found.group(1)}')
             elif found.group(2) and found.group(2) not in ids[page]:

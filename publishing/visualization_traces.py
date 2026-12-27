@@ -18,6 +18,7 @@ import sys
 import tempfile
 
 from .visualization_config import VisualizationOptions, contained_path
+from .visualization_scenes import validate_standalone_tags
 from .visualization_tags import Tag, scan_document
 
 
@@ -34,12 +35,22 @@ class TaggedExample:
         return f'{self.path.relative_to(repo)}:{self.tag.line}: [VIS]'
 
 
-def markdown_files(repo: Path, options: VisualizationOptions) -> list[Path]:
+def markdown_files(
+    repo: Path,
+    options: VisualizationOptions,
+    exclude: tuple[str, ...] = (),
+) -> list[Path]:
+    exclude_set = set(exclude)
+    resolved_repo = repo.resolve()
     files = set()
     for root in options.roots:
         for path in contained_path(repo, root).rglob('*.md'):
-            if not path.resolve().is_relative_to(repo.resolve()):
+            resolved = path.resolve()
+            if not resolved.is_relative_to(resolved_repo):
                 raise VisualizationError(f'{path}: [VIS] source symlink escapes repository')
+            rel = resolved.relative_to(resolved_repo).as_posix()
+            if rel in exclude_set:
+                continue
             files.add(path)
     return sorted(files)
 
@@ -123,22 +134,38 @@ class TraceStore:
 class Traces:
     """Tagged examples of a course, and where their traces are stored."""
 
-    def __init__(self, repo: Path, config, selected_paths=None, *, command=None):
+    def __init__(self, repo: Path, config, selected_paths=None, *, command=None,
+                 check_orphans: bool = False):
         self.repo = repo
         self.options: VisualizationOptions = config.visualizations
-        self.store = TraceStore(repo, self.options, command)
-        self.directory = self.store.directory
-        self.tracer = self.store.tracer
+        self.store = TraceStore(repo, self.options, command) if self.options.tracer else None
+        self.directory = self.store.directory if self.store is not None else contained_path(repo, self.options.traces)
+        self.tracer = self.store.tracer if self.store is not None else None
+        self.all_examples: list[TaggedExample] = []
         self.examples: list[TaggedExample] = []
+        self.standalone_examples: list[TaggedExample] = []
         self.errors: list[str] = []
         selected = None if selected_paths is None else {Path(p).resolve() for p in selected_paths}
-        for path in markdown_files(repo, self.options):
+        exclude = tuple(getattr(config, 'exclude', ()) or ())
+        for path in markdown_files(repo, self.options, exclude=exclude):
             if selected is None or path.resolve() in selected:
                 scanned = scan_document(path.read_text(encoding='utf-8'), path.relative_to(repo))
                 self.errors.extend(scanned.errors)
-                self.examples.extend(TaggedExample(path, tag) for tag in scanned.tags)
+                for tag in scanned.tags:
+                    example = TaggedExample(path, tag)
+                    self.all_examples.append(example)
+                    if tag.is_standalone:
+                        self.standalone_examples.append(example)
+                    else:
+                        self.examples.append(example)
+        self.errors.extend(
+            validate_standalone_tags(
+                repo, self.options, self.all_examples, check_orphans=check_orphans
+            )
+        )
 
     def path(self, example: TaggedExample) -> Path:
+        assert self.store is not None, 'trace store requested when tracer is disabled'
         return self.store.path(example.tag)
 
     def cache_key(self) -> str:
@@ -147,6 +174,8 @@ class Traces:
         return hashlib.sha256('\n'.join(keys).encode()).hexdigest()
 
     def missing(self) -> list[str]:
+        if not self.options.tracer or not self.examples:
+            return []
         command = generate_command(self.options)
         return [f'{example.location(self.repo)} missing trace; run `{command}`'
                 for example in self.examples if not self.path(example).is_file()]
@@ -156,9 +185,13 @@ class Traces:
 
         Each trace is an independent tracer process, so they run in parallel.
         """
+        if not self.options.tracer:
+            return []
         wanted = {}
         for example in self.examples:
             wanted.setdefault(self.path(example), example)
+        if not wanted and not (prune and self.directory.is_dir()):
+            return []
         self.directory.mkdir(parents=True, exist_ok=True)
         pending = [(target, example) for target, example in wanted.items() if not target.is_file()]
         with tempfile.TemporaryDirectory(prefix='course-visualizations-') as scratch, \
@@ -172,6 +205,8 @@ class Traces:
         return errors
 
     def _generate_one(self, source: Path, target: Path, example: TaggedExample) -> str | None:
+        assert self.tracer is not None
+        assert example.tag.source is not None
         print(f'visualizations: tracing {example.path.relative_to(self.repo)}:'
               f'{example.tag.line}', flush=True)
         source.write_text(example.tag.source.source + '\n', encoding='utf-8')
@@ -190,21 +225,27 @@ class Traces:
 
 
 def check_tags(repo: Path, config, selected_paths=None) -> list[str]:
-    """Tag syntax only; needs neither the toolchain nor stored traces."""
+    """Tag syntax and standalone scene checks; needs neither the toolchain nor stored traces."""
     if config.visualizations is None:
         return []
     try:
-        return Traces(repo, config, selected_paths).errors
+        return Traces(repo, config, selected_paths, check_orphans=False).errors
     except (VisualizationError, ValueError, OSError) as exc:
         return [str(exc)]
 
 
 def validate(repo: Path, config, selected_paths=None, *, command=None) -> list[str]:
-    """Read-only: tags must be well formed and each must have its trace."""
+    """Read-only: tags must be well formed, scenes valid, and trace tags have their traces."""
     if config.visualizations is None:
         return []
     try:
-        traces = Traces(repo, config, selected_paths, command=command)
+        traces = Traces(
+            repo,
+            config,
+            selected_paths,
+            command=command,
+            check_orphans=(selected_paths is None),
+        )
         return traces.errors + traces.missing()
     except (VisualizationError, ValueError, OSError) as exc:
         return [str(exc)]
@@ -215,7 +256,13 @@ def generate(repo: Path, config, selected_paths=None, *, command=None) -> list[s
     if config.visualizations is None:
         return []
     try:
-        traces = Traces(repo, config, selected_paths, command=command)
+        traces = Traces(
+            repo,
+            config,
+            selected_paths,
+            command=command,
+            check_orphans=(selected_paths is None),
+        )
         if traces.errors:
             return traces.errors
         return traces.generate(prune=selected_paths is None)
@@ -226,7 +273,7 @@ def generate(repo: Path, config, selected_paths=None, *, command=None) -> list[s
 def ci_outputs(repo: Path, config) -> dict[str, str]:
     """What the shared CI action needs to restore traces and enter the toolchain."""
     options = config.visualizations
-    if options is None:
+    if options is None or not options.tracer:
         return {'visualizations': 'false'}
     traces = Traces(repo, config)
     return {

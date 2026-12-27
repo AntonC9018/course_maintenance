@@ -690,10 +690,13 @@ def collect_projection_data(course_repo: Path, config, identity,
     mermaid_files: dict[str, str] = {}
     nav: list[dict] = []
     errors: list[str] = []
+    vis = config.visualizations
     players = None
-    if config.visualizations is not None:
+    if vis is not None and vis.tracer:
         from .visualization_traces import TraceStore, generate_command
-        players = TraceStore(repo, config.visualizations)
+        players = TraceStore(repo, vis)
+    site_base = get_base(identity)
+    scene_hash_cache: dict[str, str] = {}
 
     for rel in sorted(final_slugs):
         lesson = by_rel.get(rel)
@@ -752,21 +755,56 @@ def collect_projection_data(course_repo: Path, config, identity,
             if svg_rel not in mermaid_files:
                 mermaid_files[svg_rel] = svg_content
         converted = converted2
-        if players is not None:
-            # Last, so link and math rewriting never see the embedded traces.
+        if vis is not None and any(rel == root or rel.startswith(root + '/') for root in vis.roots):
+            # Last, so link and math rewriting never see the embedded visualizations.
+            from .visualization_scenes import scene_version_hash, standalone_player
             from .visualization_site import with_players
-            from .visualization_traces import VisualizationError
+            from .visualization_traces import VisualizationError, generate_command
+
+            def _render_standalone(tag, _lang=lesson.language):
+                if vis.scenes is None or tag.src is None:
+                    return None
+                if tag.src not in scene_hash_cache:
+                    scene_hash_cache[tag.src] = scene_version_hash(repo, vis, tag.src)
+                return standalone_player(
+                    tag, vis, site_base, _lang, scene_hash_cache[tag.src]
+                )
+
             try:
-                body, missing = with_players('\n'.join(converted), players.load)
-            except (VisualizationError, ValueError) as exc:
+                body, missing = with_players(
+                    '\n'.join(converted),
+                    players.load if players is not None else None,
+                    render_standalone=_render_standalone,
+                )
+            except (VisualizationError, json.JSONDecodeError) as exc:
                 # The tracer's revision failed, or a stored trace is not valid JSON.
                 errors.append(f"{rel}: [VIS] cannot embed traces: {exc}")
                 continue
+            except (ValueError, OSError) as exc:
+                # A standalone scene file or local asset is missing or unreadable.
+                errors.append(f"{rel}: [VIS] cannot embed standalone visualization: {exc}")
+                continue
             if missing:
-                # Projected line numbers differ from the lesson's, so count
-                # instead; `publishing check` names each tag's source line.
-                errors.append(f"{rel}: [VIS] {len(missing)} tag(s) without a trace; run "
-                              f"`{generate_command(config.visualizations)}`")
+                missing_traces = [tag for tag in missing if not tag.is_standalone]
+                missing_scenes = [tag for tag in missing if tag.is_standalone]
+                if missing_traces:
+                    if not vis.tracer:
+                        errors.append(
+                            f"{rel}: [VIS] {len(missing_traces)} trace tag(s) require a configured "
+                            f"tracer (set templates/shell/traces) or use src=\"...\" for a standalone scene"
+                        )
+                    else:
+                        # Projected line numbers differ from the lesson's, so count
+                        # instead; `publishing check` names each tag's source line.
+                        errors.append(
+                            f"{rel}: [VIS] {len(missing_traces)} tag(s) without a trace; run "
+                            f"`{generate_command(vis)}`"
+                        )
+                if missing_scenes:
+                    errors.append(
+                        f"{rel}: [VIS] {len(missing_scenes)} standalone visualization(s) require "
+                        f"visualizations.scenes in course-publishing.json"
+                    )
                 continue
             converted = body.split('\n')
         order = orders.get(rel, 1)
@@ -856,6 +894,9 @@ def write_projection(out_dir: Path, files: dict[str, str],
         dest = out_dir / "public" / Path(*copy_rel.split('/'))
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(Path(src_abs).read_bytes())
+    if config.visualizations is not None and config.visualizations.scenes is not None:
+        from .visualization_scenes import copy_standalone_scenes
+        copy_standalone_scenes(config.visualizations, config.course_repo, out_dir / "public")
     (out_dir / 'nav.json').write_text(
         json.dumps(nav, ensure_ascii=False, indent=2, sort_keys=True)
         + '\n', encoding='utf-8')
