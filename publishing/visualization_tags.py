@@ -21,9 +21,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
+import urllib.parse
 
 CPP_LANGUAGES = frozenset({'cpp', 'c++', 'cxx'})
 STANDALONE_ATTRS = frozenset({'src', 'title', 'height', 'aspect'})
+RESERVED_SCENE_QUERY_PARAMS = frozenset({'embed', 'lang', 'v'})
+SKIP_SCENE_ENTRIES = frozenset({'node_modules', '__pycache__'})
 MIN_HEIGHT = 120
 MAX_HEIGHT = 2000
 
@@ -41,8 +44,8 @@ _BLOCK_BOUNDARY = re.compile(r'</?details\b|^ {0,3}(?:`{3,}|~{3,})',
                              re.IGNORECASE | re.MULTILINE)
 _QUERY_RE = re.compile(r'^[A-Za-z0-9_.=&%-]+$')
 _SCENE_PATH_RE = re.compile(r'^[A-Za-z0-9_./-]+$')
-_HEIGHT_RE = re.compile(r'^(\d+)(?:px)?$')
-_ASPECT_STRICT_RE = re.compile(r'^(\d+(?:\.\d+)?)[/:](\d+(?:\.\d+)?)$')
+_HEIGHT_RE = re.compile(r'^([0-9]+)(?:px)?$')
+_ASPECT_STRICT_RE = re.compile(r'^([0-9]+(?:\.[0-9]+)?)[/:]([0-9]+(?:\.[0-9]+)?)$')
 _WINDOWS_DRIVE_RE = re.compile(r'^[A-Za-z]:')
 
 
@@ -117,12 +120,20 @@ def _parse_src(value: str) -> tuple[str | None, str | None, str | None]:
     if sep:
         if not query or '?' in query or not _QUERY_RE.fullmatch(query):
             return None, None, f'invalid query string in src={value!r}'
+        for key, _val in urllib.parse.parse_qsl(query, keep_blank_values=True):
+            if key.lower() in RESERVED_SCENE_QUERY_PARAMS:
+                return None, None, (
+                    f'src query must not set reserved parameter {key!r} '
+                    '(embed, lang, and v are managed by the host)'
+                )
     else:
         query = None
+    parts = path.split('/')
     if (not path or '\\' in path or path.startswith('/')
             or _WINDOWS_DRIVE_RE.match(path)
             or not _SCENE_PATH_RE.fullmatch(path)
-            or any(part in {'', '.', '..'} or part.startswith('.') for part in path.split('/'))):
+            or any(part in {'', '.', '..'} or part.startswith('.') or part in SKIP_SCENE_ENTRIES
+                   for part in parts)):
         return None, None, f'src must be a canonical relative .html path: {value!r}'
     if not path.endswith('.html'):
         return None, None, f'src must point to an .html scene file: {value!r}'
@@ -178,10 +189,10 @@ def _parse_standalone_attrs(body: str) -> tuple[_ParsedOpening | None, str | Non
     if 'title' in attrs:
         raw_title = attrs['title']
         if (not raw_title.strip() or raw_title.strip() != raw_title
-                or re.search(r'[\[\]<>"\n\r]', raw_title)):
+                or re.search(r'[\[\]<>"\\\n\r]', raw_title)):
             return None, (
                 'visualization title must be a single line of text without '
-                'brackets, angle brackets, or quotes'
+                'brackets, angle brackets, quotes, or backslashes'
             )
         title = raw_title
 

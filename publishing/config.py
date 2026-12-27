@@ -469,6 +469,16 @@ def load_config(course_repo: Path | str) -> PublishingConfig:
     except ValueError as exc:
         raise _fail(str(exc), path=cfg_path) from exc
 
+    if visualizations is not None:
+        if visualizations.scenes is not None:
+            check_exact_resolution(
+                repo, visualizations.scenes, kind="visualizations.scenes", config_path=cfg_path
+            )
+        for vroot in visualizations.roots:
+            check_exact_resolution(
+                repo, vroot, kind="visualizations.roots", config_path=cfg_path
+            )
+
     return PublishingConfig(
         version=1,
         default_language=default,

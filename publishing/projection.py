@@ -693,10 +693,17 @@ def collect_projection_data(course_repo: Path, config, identity,
     vis = config.visualizations
     players = None
     if vis is not None and vis.tracer:
-        from .visualization_traces import TraceStore, generate_command
+        from .visualization_traces import TraceStore
         players = TraceStore(repo, vis)
     site_base = get_base(identity)
     scene_hash_cache: dict[str, str] = {}
+    scene_check_cache: dict[str, list[str]] = {}
+    if vis is not None and vis.scenes is not None:
+        from .visualization_scenes import list_scene_files, scene_root
+        try:
+            list_scene_files(scene_root(repo, vis))
+        except (ValueError, OSError) as exc:
+            errors.append(f"{vis.scenes}: [VIS] {exc}")
 
     for rel in sorted(final_slugs):
         lesson = by_rel.get(rel)
@@ -757,31 +764,50 @@ def collect_projection_data(course_repo: Path, config, identity,
         converted = converted2
         if vis is not None and any(rel == root or rel.startswith(root + '/') for root in vis.roots):
             # Last, so link and math rewriting never see the embedded visualizations.
-            from .visualization_scenes import scene_version_hash, standalone_player
+            from .visualization_scenes import (
+                StandaloneSceneError,
+                check_scene_file,
+                scene_version_hash,
+                standalone_player,
+            )
             from .visualization_site import with_players
+            from .visualization_tags import scan_document
             from .visualization_traces import VisualizationError, generate_command
+
+            joined_body = '\n'.join(converted)
+            scan_errors = scan_document(joined_body, rel).errors
+            if scan_errors:
+                errors.extend(scan_errors)
+                continue
 
             def _render_standalone(tag, _lang=lesson.language):
                 if vis.scenes is None or tag.src is None:
                     return None
-                if tag.src not in scene_hash_cache:
-                    scene_hash_cache[tag.src] = scene_version_hash(repo, vis, tag.src)
+                if tag.src not in scene_check_cache:
+                    scene_check_cache[tag.src] = check_scene_file(repo, vis, tag.src)
+                if scene_check_cache[tag.src]:
+                    raise StandaloneSceneError('; '.join(scene_check_cache[tag.src]))
+                try:
+                    if tag.src not in scene_hash_cache:
+                        scene_hash_cache[tag.src] = scene_version_hash(repo, vis, tag.src)
+                except (ValueError, OSError) as exc:
+                    raise StandaloneSceneError(str(exc)) from exc
                 return standalone_player(
                     tag, vis, site_base, _lang, scene_hash_cache[tag.src]
                 )
 
             try:
                 body, missing = with_players(
-                    '\n'.join(converted),
+                    joined_body,
                     players.load if players is not None else None,
                     render_standalone=_render_standalone,
                 )
-            except (VisualizationError, json.JSONDecodeError) as exc:
-                # The tracer's revision failed, or a stored trace is not valid JSON.
+            except (VisualizationError, json.JSONDecodeError, OSError) as exc:
+                # The tracer's revision failed, or a stored trace is missing/invalid JSON.
                 errors.append(f"{rel}: [VIS] cannot embed traces: {exc}")
                 continue
-            except (ValueError, OSError) as exc:
-                # A standalone scene file or local asset is missing or unreadable.
+            except StandaloneSceneError as exc:
+                # A standalone scene file or local asset is missing or invalid.
                 errors.append(f"{rel}: [VIS] cannot embed standalone visualization: {exc}")
                 continue
             if missing:
@@ -1049,7 +1075,7 @@ def run_projection_build(course_repo: Path, args) -> int:
     try:
         write_projection(out_resolved, files, copy_list, nav,
                          config, identity)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         print(f"error: cannot write projection to {out_resolved}: {exc}; "
               f"{_FIX_PROJECTION}", file=sys.stderr)
         return 1

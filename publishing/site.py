@@ -1196,7 +1196,7 @@ def run_site_build(course_repo: Path, args) -> int:
         write_site_project(out_resolved, augmented, copy_list, nav,
                            per_locale, lab_sequences, config, identity,
                            starlight_sidebar, redirects)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         print(f"error: cannot write site project to {out_resolved}: {exc}; "
               f"operation: site build", file=sys.stderr)
         return 1

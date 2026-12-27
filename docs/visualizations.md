@@ -72,9 +72,9 @@ Place a paired tag anywhere in a lesson — either directly in prose or inside a
 No preceding code fence is required:
 
 ```markdown
-<!-- <visualization src="01_vector_decomposition.html" title="Vector decomposition"> -->
+<!-- <visualization src="01_vector_decomposition.html" title="Vectors"> -->
 
-[▶ Vector decomposition (interactive visualization on the course site)](https://collisions.curmanschii.top/en/lab-vectors/#velocity)
+[▶ Vectors (interactive visualization on the course site)](https://site.example/en/vectors/#vel)
 
 <!-- </visualization> -->
 ```
@@ -84,13 +84,14 @@ Supported opening-tag attributes (all double-quoted, in any order, single-line o
 - `src="path.html"` (**required**): canonical relative path to an `.html` file inside
   `visualizations.scenes` (for example, `01_vector_decomposition.html` or `02_grid/index.html`).
   An optional query string (`raycast.html?mode=diagonal`) is preserved on both the embedded iframe
-  and the standalone link.
-- `title="Label"` (optional): single-line label without `[`, `]`, `<`, `>`, or `"`. Used as the
-  iframe's accessible `title`, toolbar caption, and GitHub fallback link text.
+  and the standalone link; reserved host keys (`embed`, `lang`, `v`) cannot be set in `src`.
+- `title="Label"` (optional): single-line label without `[`, `]`, `<`, `>`, `"`, or `\`. Used as
+  the iframe's accessible `title`, toolbar caption, and GitHub fallback link text.
 - `height="420"` or `height="420px"` (optional): fixed viewport height in pixels (`120`–`2000`).
 - `aspect="16/9"` or `aspect="16:9"` (optional): responsive CSS aspect ratio. Specify at most one
-  of `height` or `aspect`. When omitted, the viewport defaults to a responsive `16 / 10` frame
-  (minimum `360px` tall) and adapts if the scene posts resize messages.
+  of `height` or `aspect`; both lock the viewport sizing against dynamic resize messages. When
+  omitted, the viewport defaults to a responsive `16 / 10` frame (minimum `360px` tall) and adapts
+  if the scene posts resize messages.
 
 Do not mix `template` or bare tracer flags with `src`.
 
@@ -133,13 +134,16 @@ clean standalone scene URL without `embed=1`.
 
 Scenes work out of the box with zero boilerplate, and may optionally integrate with the host page:
 
-- **Light / dark theme**: the host mirrors Starlight's `data-theme` (`"light"` or `"dark"`) onto
-  the iframe's `document.documentElement.dataset.theme` and posts
-  `{ type: "course-visualization:theme", theme, lang }` on load and theme switches. For standalone
-  tabs, fall back to `localStorage.getItem("starlight-theme")` and `prefers-color-scheme`.
+- **Light / dark theme and readiness handshake**: the host mirrors Starlight's `data-theme`
+  (`"light"` or `"dark"`) onto the iframe's `document.documentElement.dataset.theme`, syncs its
+  `lang`, and posts `{ type: "course-visualization:theme", theme, lang }` on load and theme
+  switches. A scene may also post `{ type: "course-visualization:ready" }` to request an immediate
+  theme/language message once its listener is mounted. For standalone tabs, fall back to
+  `localStorage.getItem("starlight-theme")` and `prefers-color-scheme`.
 - **Dynamic height**: post
   `window.parent.postMessage({ type: "course-visualization:resize", height }, location.origin)`
-  (clamped to `120`–`2000` px) to fit content cleanly across desktop and mobile viewports.
+  (clamped to `120`–`2000` px) to fit content cleanly across desktop and mobile viewports (ignored
+  when the tag specifies an explicit `height` or `aspect`).
 - **Embedded vs. standalone layout**: check
   `new URLSearchParams(location.search).get("embed") === "1"` and `lang` to adjust outer padding or
   UI text.
@@ -189,7 +193,7 @@ on the course site, at the nearest preceding heading's anchor, so a GitHub reade
 ```markdown
 <!-- <visualization> -->
 
-[▶ Step through this example on the course site](https://owner.github.io/course/en/lesson/#4-heading)
+[▶ Step through this example on the course site](https://owner.github.io/course/en/lesson/#4-h)
 
 <!-- </visualization> -->
 ```

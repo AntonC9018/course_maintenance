@@ -139,7 +139,7 @@ class Traces:
         self.repo = repo
         self.options: VisualizationOptions = config.visualizations
         self.store = TraceStore(repo, self.options, command) if self.options.tracer else None
-        self.directory = self.store.directory if self.store is not None else contained_path(repo, self.options.traces)
+        self.directory = self.store.directory if self.store is not None else None
         self.tracer = self.store.tracer if self.store is not None else None
         self.all_examples: list[TaggedExample] = []
         self.examples: list[TaggedExample] = []

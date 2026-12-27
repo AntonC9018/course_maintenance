@@ -16,16 +16,17 @@ import hashlib
 import html
 import os
 from pathlib import Path
+import posixpath
+import unicodedata
 import urllib.parse
 
 from .site_assets import PUBLIC_DIR, SHORT_HASH_LEN, find_start_tags, short_bytes_hash
 from .visualization_config import VisualizationOptions, contained_path
-from .visualization_tags import MAX_HEIGHT, MIN_HEIGHT, Tag
+from .visualization_tags import MAX_HEIGHT, MIN_HEIGHT, SKIP_SCENE_ENTRIES, Tag
 
 RUNTIME_ASSET_DIR = '_course-maintenance'
 RUNTIME_CSS_NAME = 'visualizations-embed.css'
 RUNTIME_JS_NAME = 'visualizations-embed.js'
-SKIP_SCENE_ENTRIES = frozenset({'node_modules', '__pycache__'})
 
 STANDALONE_OPEN_LABELS = {
     'en': 'Open standalone ↗',
@@ -39,8 +40,20 @@ STANDALONE_DEFAULT_TITLES = {
 _EXTERNAL_SCHEMES = ('http://', 'https://', '//', 'data:', 'blob:', 'mailto:', 'javascript:')
 
 
+class StandaloneSceneError(Exception):
+    """Raised when a standalone visualization scene cannot be validated or embedded."""
+
+
+def _fold_name(name: str) -> str:
+    return unicodedata.normalize('NFC', name).casefold()
+
+
+def _has_forbidden_segment(parts: tuple[str, ...]) -> bool:
+    return any(part.startswith('.') or part in SKIP_SCENE_ENTRIES for part in parts)
+
+
 def _exact_entry_exists(root: Path, rel_posix: str) -> tuple[bool, str | None]:
-    """Check exact on-disk path components to catch case mismatches on case-insensitive FS."""
+    """Check exact on-disk path components to catch case/Unicode mismatches on case-insensitive FS."""
     cur = root
     parts = rel_posix.split('/')
     for i, part in enumerate(parts):
@@ -51,9 +64,9 @@ def _exact_entry_exists(root: Path, rel_posix: str) -> tuple[bool, str | None]:
         if part in entries:
             cur = cur / part
             continue
-        folded = part.casefold()
+        folded = _fold_name(part)
         for entry in entries:
-            if entry.casefold() == folded:
+            if _fold_name(entry) == folded:
                 found = '/'.join(parts[:i] + [entry])
                 return False, found
         return False, None
@@ -72,6 +85,9 @@ def scene_root(repo: Path, options: VisualizationOptions) -> Path:
 def resolve_scene_file(repo: Path, options: VisualizationOptions, src: str) -> Path:
     """Resolve ``src`` strictly inside ``options.scenes`` with exact-case and symlink checks."""
     scenes_dir = scene_root(repo, options)
+    parts = tuple(src.split('/'))
+    if _has_forbidden_segment(parts):
+        raise ValueError(f'scene path uses a hidden or skipped directory: {options.scenes}/{src}')
     exact, variant = _exact_entry_exists(scenes_dir, src)
     if not exact:
         if variant is not None:
@@ -79,18 +95,21 @@ def resolve_scene_file(repo: Path, options: VisualizationOptions, src: str) -> P
                 f'scene {src!r} does not match on-disk case (found {variant!r} in {options.scenes!r})'
             )
         raise ValueError(f'scene file not found: {options.scenes}/{src}')
-    target = scenes_dir.joinpath(*src.split('/'))
+    target = scenes_dir.joinpath(*parts)
     resolved_root = scenes_dir.resolve()
     resolved_target = target.resolve()
     if not resolved_target.is_relative_to(resolved_root):
         raise ValueError(f'scene file escapes {options.scenes!r}: {src!r}')
+    resolved_rel = resolved_target.relative_to(resolved_root)
+    if _has_forbidden_segment(resolved_rel.parts):
+        raise ValueError(f'scene file targets a hidden or skipped path: {options.scenes}/{src}')
     if not target.is_file():
         raise ValueError(f'scene path is not a regular file: {options.scenes}/{src}')
     return target
 
 
 def _local_asset_refs(html_text: str) -> list[str]:
-    """Return raw local URL references from ``<script src>``, ``<link rel=stylesheet>``, ``<img src>``."""
+    """Return raw local URL references from ``<script src>``, ``<link>``, ``<img src>``, ``<source src>``."""
     refs: list[str] = []
     tags = find_start_tags(
         html_text,
@@ -108,33 +127,67 @@ def _local_asset_refs(html_text: str) -> list[str]:
         if not ref:
             continue
         cleaned = ref.strip()
-        if (not cleaned or cleaned.startswith('#') or cleaned.startswith('/')
+        if (not cleaned or cleaned.startswith('#')
                 or cleaned.lower().startswith(_EXTERNAL_SCHEMES)):
             continue
         refs.append(cleaned)
     return refs
 
 
-def _resolve_local_asset(scenes_dir: Path, scene_file: Path, raw_ref: str) -> tuple[Path | None, str | None]:
+def _resolve_local_asset(
+    scenes_dir: Path,
+    scene_file: Path,
+    raw_ref: str,
+    *,
+    scene_rel: str | None = None,
+) -> tuple[Path | None, str | None]:
     """Resolve a scene-relative local asset URL; return ``(path, error_detail)``."""
     path_part = raw_ref.split('#', 1)[0].split('?', 1)[0]
     if not path_part:
         return None, None
     decoded = urllib.parse.unquote(path_part)
+    if decoded.startswith('/'):
+        return None, (
+            f'local asset {raw_ref!r} must be a relative path (not root-absolute) '
+            'so subpath deployments work'
+        )
     if '\\' in decoded:
         return None, f'local asset {raw_ref!r} must use forward slashes'
-    resolved_root = scenes_dir.resolve()
-    candidate = (scene_file.parent / decoded).resolve()
-    if not candidate.is_relative_to(resolved_root):
+
+    # Normalize lexically BEFORE Path.resolve() so exact-case checks catch mismatches
+    # even on case-insensitive filesystems (APFS/NTFS).
+    if scene_rel is not None:
+        scene_parent_rel = posixpath.dirname(scene_rel)
+    else:
+        try:
+            scene_parent_rel = scene_file.relative_to(scenes_dir).parent.as_posix()
+        except ValueError:
+            scene_parent_rel = scene_file.resolve().relative_to(scenes_dir.resolve()).parent.as_posix()
+        if scene_parent_rel == '.':
+            scene_parent_rel = ''
+
+    joined = posixpath.join(scene_parent_rel, decoded) if scene_parent_rel else decoded
+    lexical_rel = posixpath.normpath(joined)
+    if (not lexical_rel or lexical_rel in {'.', '..'}
+            or lexical_rel.startswith('../') or lexical_rel.startswith('/')):
         return None, f'local asset {raw_ref!r} escapes {scenes_dir.name!r}'
-    rel = candidate.relative_to(resolved_root)
-    if any(part.startswith('.') or part in SKIP_SCENE_ENTRIES for part in rel.parts):
+    lexical_parts = tuple(lexical_rel.split('/'))
+    if _has_forbidden_segment(lexical_parts):
         return None, f'local asset {raw_ref!r} points to a hidden or skipped path'
-    exact, variant = _exact_entry_exists(scenes_dir, rel.as_posix())
+
+    exact, variant = _exact_entry_exists(scenes_dir, lexical_rel)
     if not exact:
         if variant is not None:
             return None, f'local asset {raw_ref!r} case mismatch (found {variant!r})'
         return None, f'missing local asset {raw_ref!r}'
+
+    resolved_root = scenes_dir.resolve()
+    candidate = scenes_dir.joinpath(*lexical_parts).resolve()
+    if not candidate.is_relative_to(resolved_root):
+        return None, f'local asset {raw_ref!r} escapes {scenes_dir.name!r}'
+    resolved_rel = candidate.relative_to(resolved_root)
+    if _has_forbidden_segment(resolved_rel.parts):
+        return None, f'local asset {raw_ref!r} targets a hidden or skipped path'
     if not candidate.is_file():
         return None, f'local asset {raw_ref!r} is not a file'
     return candidate, None
@@ -155,33 +208,72 @@ def check_scene_file(repo: Path, options: VisualizationOptions, src: str) -> lis
         return [f'scene file is empty: {options.scenes}/{src}']
     errors: list[str] = []
     for ref in _local_asset_refs(html_text):
-        _path, err = _resolve_local_asset(scenes_dir, scene_file, ref)
+        _path, err = _resolve_local_asset(scenes_dir, scene_file, ref, scene_rel=src)
         if err:
             errors.append(f'scene {src!r}: {err}')
     return errors
 
 
 def list_scene_files(scenes_dir: Path) -> list[tuple[Path, str]]:
-    """Return sorted ``(abs_path, rel_posix)`` for all publishable files in ``scenes_dir``."""
+    """Return sorted ``(abs_path, rel_posix)`` for all publishable files in ``scenes_dir``.
+
+    Rejects escaping symlinks, directory symlink cycles, symlinks targeting hidden/skipped
+    entries, and case/Unicode-folded duplicate paths.
+    """
     resolved_root = scenes_dir.resolve()
+    try:
+        root_stat = resolved_root.stat()
+    except OSError as exc:
+        raise ValueError(f'cannot stat standalone visualization directory {scenes_dir}: {exc}') from exc
+
     collected: list[tuple[Path, str]] = []
-    for dirpath, dirnames, filenames in os.walk(scenes_dir, followlinks=True):
-        dirnames[:] = sorted(
-            d for d in dirnames
-            if not d.startswith('.') and d not in SKIP_SCENE_ENTRIES
-        )
-        cur = Path(dirpath)
-        if not cur.resolve().is_relative_to(resolved_root):
-            raise ValueError(f'standalone visualization directory symlink escapes {scenes_dir}: {cur}')
-        for name in sorted(filenames):
+    seen_folded: dict[str, str] = {}
+
+    def _walk(cur: Path, ancestors: frozenset[tuple[int, int]]) -> None:
+        try:
+            entries = sorted(os.listdir(cur))
+        except OSError as exc:
+            raise ValueError(f'cannot list standalone visualization directory {cur}: {exc}') from exc
+        for name in entries:
             if name.startswith('.') or name in SKIP_SCENE_ENTRIES:
                 continue
             path = cur / name
-            if not path.resolve().is_relative_to(resolved_root):
-                raise ValueError(f'standalone visualization file symlink escapes {scenes_dir}: {path}')
-            if path.is_file():
-                rel = path.relative_to(scenes_dir).as_posix()
+            try:
+                resolved = path.resolve()
+            except OSError as exc:
+                raise ValueError(f'cannot resolve standalone visualization entry {path}: {exc}') from exc
+            if not resolved.is_relative_to(resolved_root):
+                raise ValueError(
+                    f'standalone visualization symlink escapes {scenes_dir}: {path}'
+                )
+            resolved_rel = resolved.relative_to(resolved_root)
+            if _has_forbidden_segment(resolved_rel.parts):
+                raise ValueError(
+                    f'standalone visualization symlink targets hidden or skipped path: {path}'
+                )
+            rel = path.relative_to(scenes_dir).as_posix()
+            folded = _fold_name(rel)
+            if folded in seen_folded and seen_folded[folded] != rel:
+                raise ValueError(
+                    f'case-folded duplicate paths in {scenes_dir}: '
+                    f'{seen_folded[folded]!r} and {rel!r}'
+                )
+            seen_folded[folded] = rel
+            if path.is_dir():
+                try:
+                    st = resolved.stat()
+                except OSError as exc:
+                    raise ValueError(f'cannot stat standalone visualization directory {path}: {exc}') from exc
+                key = (st.st_dev, st.st_ino)
+                if key in ancestors:
+                    raise ValueError(
+                        f'standalone visualization directory symlink cycle detected: {path}'
+                    )
+                _walk(path, ancestors | {key})
+            elif path.is_file():
                 collected.append((path, rel))
+
+    _walk(scenes_dir, frozenset({(root_stat.st_dev, root_stat.st_ino)}))
     collected.sort(key=lambda item: item[1])
     return collected
 
@@ -246,11 +338,11 @@ def scene_version_hash(repo: Path, options: VisualizationOptions, src: str) -> s
     hasher.update(src.encode('utf-8') + b'\0' + raw_html)
     try:
         html_text = raw_html.decode('utf-8')
-    except UnicodeDecodeError:
-        return hasher.hexdigest()[:SHORT_HASH_LEN]
+    except UnicodeDecodeError as exc:
+        raise ValueError(f'cannot read scene {options.scenes}/{src} as UTF-8: {exc}') from exc
     assets: dict[str, Path] = {}
     for ref in _local_asset_refs(html_text):
-        asset_path, err = _resolve_local_asset(scenes_dir, scene_file, ref)
+        asset_path, err = _resolve_local_asset(scenes_dir, scene_file, ref, scene_rel=src)
         if asset_path is not None and err is None:
             rel = asset_path.relative_to(scenes_dir.resolve()).as_posix()
             assets[rel] = asset_path
@@ -274,7 +366,13 @@ def standalone_urls(
     standalone_href = f'{path_url}?{tag.query}' if tag.query else path_url
     embed_parts: list[str] = []
     if tag.query:
-        embed_parts.append(tag.query)
+        filtered = [
+            (k, v)
+            for k, v in urllib.parse.parse_qsl(tag.query, keep_blank_values=True)
+            if k.lower() not in {'embed', 'lang', 'v'}
+        ]
+        if filtered:
+            embed_parts.append(urllib.parse.urlencode(filtered))
     embed_parts.append('embed=1')
     embed_parts.append(f'lang={urllib.parse.quote(lang, safe="")}')
     if version:
@@ -295,11 +393,13 @@ def standalone_player(
     display_title = tag.title or STANDALONE_DEFAULT_TITLES.get(lang, STANDALONE_DEFAULT_TITLES['en'])
     open_label = STANDALONE_OPEN_LABELS.get(lang, STANDALONE_OPEN_LABELS['en'])
 
-    viewport_style = ''
+    viewport_attrs = ''
     if tag.height is not None:
-        viewport_style = f' style="height:{tag.height}px"'
+        viewport_attrs = f' data-vis-fixed-size="1" style="height:{tag.height}px"'
     elif tag.aspect is not None:
-        viewport_style = f' style="aspect-ratio:{html.escape(tag.aspect, quote=True)}"'
+        viewport_attrs = (
+            f' data-vis-fixed-size="1" style="aspect-ratio:{html.escape(tag.aspect, quote=True)}"'
+        )
 
     esc_lang = html.escape(lang, quote=True)
     esc_standalone = html.escape(standalone_href, quote=True)
@@ -316,7 +416,7 @@ def standalone_player(
         f'<a class="course-visualization-scene-open" href="{esc_standalone}" '
         f'target="_blank" rel="noopener noreferrer">{esc_open_text}</a>'
         f'</div>'
-        f'<div class="course-visualization-scene-viewport"{viewport_style}>'
+        f'<div class="course-visualization-scene-viewport"{viewport_attrs}>'
         f'<iframe class="course-visualization-scene-iframe" src="{esc_embed}" '
         f'title="{esc_title_attr}" loading="lazy" allowfullscreen></iframe>'
         f'</div>'
@@ -386,6 +486,9 @@ def standalone_embed_css() -> str:
         "  aspect-ratio: auto;\n"
         "  min-height: 0;\n"
         "}\n"
+        ".course-visualization-scene-viewport[style*=\"aspect-ratio:\"] {\n"
+        "  min-height: 0;\n"
+        "}\n"
         ".course-visualization-scene-iframe {\n"
         "  display: block;\n"
         "  width: 100%;\n"
@@ -413,14 +516,23 @@ def standalone_embed_js() -> str:
         "    const fig = iframe.closest('.course-visualization-scene');\n"
         "    return (fig && fig.dataset.visLang) || document.documentElement.lang || 'en';\n"
         "  }\n"
+        "  function isIframeVisible(iframe) {\n"
+        "    let details = iframe.closest('details');\n"
+        "    while (details) {\n"
+        "      if (!details.open) return false;\n"
+        "      details = details.parentElement ? details.parentElement.closest('details') : null;\n"
+        "    }\n"
+        "    return true;\n"
+        "  }\n"
         "  function syncIframe(iframe, eventType) {\n"
         "    const theme = currentTheme();\n"
         "    const lang = frameLang(iframe);\n"
         "    try {\n"
         "      const doc = iframe.contentDocument;\n"
+        "      if (doc && doc.URL === 'about:blank') return;\n"
         "      if (doc && doc.documentElement) {\n"
         "        doc.documentElement.dataset.theme = theme;\n"
-        "        if (!doc.documentElement.lang) doc.documentElement.lang = lang;\n"
+        "        if (lang) doc.documentElement.lang = lang;\n"
         "      }\n"
         "    } catch {}\n"
         "    try {\n"
@@ -443,7 +555,11 @@ def standalone_embed_js() -> str:
         "    iframes.forEach((iframe) => {\n"
         "      iframe.addEventListener('load', () => syncIframe(iframe, 'course-visualization:theme'));\n"
         "      try {\n"
-        "        if (iframe.contentDocument && iframe.contentDocument.readyState === 'complete') {\n"
+        "        if (\n"
+        "          iframe.contentDocument &&\n"
+        "          iframe.contentDocument.readyState === 'complete' &&\n"
+        "          iframe.contentDocument.URL !== 'about:blank'\n"
+        "        ) {\n"
         "          syncIframe(iframe, 'course-visualization:theme');\n"
         "        }\n"
         "      } catch {}\n"
@@ -455,7 +571,9 @@ def standalone_embed_js() -> str:
         "          detailEl.addEventListener('toggle', () => {\n"
         "            if (detailEl.open) {\n"
         "              detailEl.querySelectorAll('.course-visualization-scene-iframe').forEach((child) => {\n"
-        "                syncIframe(child, 'course-visualization:visible');\n"
+        "                if (isIframeVisible(child)) {\n"
+        "                  syncIframe(child, 'course-visualization:visible');\n"
+        "                }\n"
         "              });\n"
         "            }\n"
         "          });\n"
@@ -478,9 +596,9 @@ def standalone_embed_js() -> str:
         "      if (type === 'course-visualization:ready') {\n"
         "        syncIframe(iframe, 'course-visualization:theme');\n"
         "      } else if (typeof event.data.height === 'number' && Number.isFinite(event.data.height)) {\n"
-        "        const clamped = Math.max(MIN_H, Math.min(MAX_H, Math.round(event.data.height)));\n"
         "        const viewport = iframe.closest('.course-visualization-scene-viewport');\n"
-        "        if (viewport) {\n"
+        "        if (viewport && viewport.dataset.visFixedSize !== '1') {\n"
+        "          const clamped = Math.max(MIN_H, Math.min(MAX_H, Math.round(event.data.height)));\n"
         "          viewport.style.height = clamped + 'px';\n"
         "          viewport.style.aspectRatio = 'auto';\n"
         "          viewport.style.minHeight = '0';\n"

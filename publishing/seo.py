@@ -23,10 +23,10 @@ _IMAGE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
 _LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 _LIST_MARKER = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 _EMPHASIS = re.compile(r"(\*\*|__|\*|_|`)")
-_SKIPPED_LINE = re.compile(
-    r"^\s*(?:#{1,6}(?:\s|$)|>|:::|\$\$|(?:-{3,}|\*{3,})\s*$"
-    r'|<div class="course-visualization">'
-    r'|<figure class="course-visualization-scene"(?:\s|>))'
+_SKIPPED_LINE = re.compile(r"^\s*(?:#{1,6}(?:\s|$)|>|:::|\$\$|(?:-{3,}|\*{3,})\s*$)")
+_VIS_EMBED = re.compile(
+    r'<div class="course-visualization"><script type="application/json">.*?</script></div>'
+    r'|<figure class="course-visualization-scene"(?:\s[^>]*)?>.*?</figure>'
 )
 _PIPE = re.compile(r"\\.|(\|)")
 _TABLE_DELIMITER = re.compile(r":?-+:?")
@@ -82,7 +82,8 @@ def _clean_prose(text: str) -> str:
         return token
 
     text = _CODE_SPAN.sub(protect, text)
-    if _LINK.fullmatch(text) or _IMAGE.fullmatch(text):
+    text = _VIS_EMBED.sub("", text).strip()
+    if not text or _LINK.fullmatch(text) or _IMAGE.fullmatch(text):
         return ""
     text = _IMAGE.sub("", text)
     text = _LINK.sub(r"\1", text)

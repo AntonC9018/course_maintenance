@@ -87,17 +87,13 @@ def parse_visualizations(
         scenes_route = defaults.scenes_route
 
     if scenes is not None:
-        top_segment = scenes_route.split('/', 1)[0]
-        reserved = set(RESERVED_SCENE_ROUTES)
-        for route in reserved_routes:
-            norm = route.strip('/')
-            if norm:
-                reserved.add(norm)
-        if scenes_route in reserved or top_segment in RESERVED_SCENE_ROUTES:
+        top_segment = scenes_route.split('/', 1)[0].casefold()
+        if top_segment in RESERVED_SCENE_ROUTES:
             raise ValueError(f'visualizations.scenes_route collides with a reserved route: {scenes_route!r}')
+        folded_route = scenes_route.casefold()
         for route in reserved_routes:
             norm = route.strip('/')
-            if norm and _paths_overlap(scenes_route, norm):
+            if norm and _paths_overlap(folded_route, norm.casefold()):
                 raise ValueError(
                     f'visualizations.scenes_route {scenes_route!r} overlaps configured route {norm!r}'
                 )
@@ -123,15 +119,19 @@ def parse_visualizations(
     if not isinstance(shell, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]*', shell):
         raise ValueError('visualizations.shell must name a dev shell of the course flake')
     labels = _parse_labels(raw.get('labels', {}))
-    for value in [templates, traces, *roots]:
+    paths_to_check = [*roots, templates, traces] if tracer else list(roots)
+    for value in paths_to_check:
         contained_path(repo, value)
     if tracer and scenes is not None:
-        if scenes == templates or templates.startswith(scenes + '/'):
+        scenes_resolved = contained_path(repo, scenes).resolve()
+        templates_resolved = contained_path(repo, templates).resolve()
+        traces_resolved = contained_path(repo, traces).resolve()
+        if scenes_resolved == templates_resolved or templates_resolved.is_relative_to(scenes_resolved):
             raise ValueError(
                 'visualizations.scenes must not equal or contain visualizations.templates '
                 '(use a subdirectory such as visualizations/scenes)'
             )
-        if _paths_overlap(scenes, traces):
+        if scenes_resolved.is_relative_to(traces_resolved) or traces_resolved.is_relative_to(scenes_resolved):
             raise ValueError('visualizations.scenes must not overlap visualizations.traces')
     for root in roots:
         # A mistyped root would match no lessons and silently check nothing.
@@ -161,7 +161,7 @@ def _parse_labels(raw: object) -> dict[str, dict[str, str]]:
         if not re.fullmatch(r'[a-z][a-z0-9-]*', template) or not isinstance(by_language, dict):
             raise ValueError(f'visualizations.labels.{template} must map languages to labels')
         for language, label in by_language.items():
-            if not isinstance(label, str) or not label.strip() or re.search(r'[\[\]\n\r]', label):
+            if not isinstance(label, str) or not label.strip() or re.search(r'[\[\]\\\n\r]', label):
                 raise ValueError(f'visualizations.labels.{template}.{language} must be one line '
-                                 'of text without brackets')
+                                 'of text without brackets or backslashes')
     return {template: dict(by_language) for template, by_language in raw.items()}

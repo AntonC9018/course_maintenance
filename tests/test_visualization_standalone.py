@@ -1,9 +1,8 @@
 """Standalone interactive web visualizations: parsing, config, validation, embedding, and build."""
 from __future__ import annotations
 
+import argparse
 import html
-import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -19,13 +18,15 @@ from publishing.visualization_scenes import (
     RUNTIME_ASSET_DIR,
     RUNTIME_CSS_NAME,
     RUNTIME_JS_NAME,
+    list_scene_files,
     scene_version_hash,
+    standalone_embed_css,
+    standalone_embed_js,
     standalone_player,
 )
 from publishing.visualization_site import (
     broken_site_links,
     standalone_link_label,
-    with_players,
     with_site_links,
 )
 from publishing.visualization_tags import scan_document
@@ -138,16 +139,24 @@ class StandaloneTagScanTest(unittest.TestCase):
             ('<!-- <visualization src="a.html#frag"> -->' + close, "#fragment"),
             ('<!-- <visualization src="a.html?"> -->' + close, "invalid query"),
             ('<!-- <visualization src="a.html?a=1?b=2"> -->' + close, "invalid query"),
+            ('<!-- <visualization src="a.html?embed=0"> -->' + close, "reserved parameter"),
+            ('<!-- <visualization src="a.html?lang=en"> -->' + close, "reserved parameter"),
+            ('<!-- <visualization src="a.html?v=123"> -->' + close, "reserved parameter"),
+            ('<!-- <visualization src="node_modules/pkg/demo.html"> -->' + close, "canonical relative"),
+            ('<!-- <visualization src="__pycache__/demo.html"> -->' + close, "canonical relative"),
             ('<!-- <visualization src="a.html" template="mem"> -->' + close, "template"),
             ('<!-- <visualization src="a.html" types> -->' + close, "bare flags"),
             ('<!-- <visualization src="a.html" foo="bar"> -->' + close, "unknown standalone"),
             ('<!-- <visualization src="a.html" src="b.html"> -->' + close, "duplicate"),
             ('<!-- <visualization title="Only title"> -->' + close, "expected src="),
             ('<!-- <visualization src="a.html" title="Bad [bracket]"> -->' + close, "title"),
+            ('<!-- <visualization src="a.html" title="Trailing \\"> -->' + close, "title"),
             ('<!-- <visualization src="a.html" title=""> -->' + close, "title"),
             ('<!-- <visualization src="a.html" height="50"> -->' + close, "between 120 and 2000"),
             ('<!-- <visualization src="a.html" height="abc"> -->' + close, "pixel integer"),
+            ('<!-- <visualization src="a.html" height="٤٢٠"> -->' + close, "pixel integer"),
             ('<!-- <visualization src="a.html" aspect="0/9"> -->' + close, "positive"),
+            ('<!-- <visualization src="a.html" aspect="١٦/٩"> -->' + close, "W/H"),
             ('<!-- <visualization src="a.html" aspect="wide"> -->' + close, "W/H"),
             ('<!-- <visualization src="a.html" height="400" aspect="16/9"> -->' + close, "not both"),
             ('<!-- <visualization src="a.html"> -->', "closing"),
@@ -218,11 +227,14 @@ class StandaloneConfigTest(unittest.TestCase):
                 {"scenes": "visualizations", "scenes_route": "mermaid"},
                 {"scenes": "visualizations", "scenes_route": "site-assets"},
                 {"scenes": "visualizations", "scenes_route": "en"},
+                {"scenes": "visualizations", "scenes_route": "pt-br"},
                 {"scenes": "visualizations", "scenes_route": "playground"},
                 {"scenes": "visualizations", "scenes_route": "playground/sub"},
                 # Hybrid cannot set scenes == templates or overlapping traces.
                 {"scenes": "visualizations", "templates": "visualizations", "roots": ["en"]},
                 {"scenes": "visualizations", "traces": "visualizations/cache", "roots": ["en"]},
+                # Labels cannot contain trailing backslashes.
+                {"scenes": "visualizations", "labels": {"standalone": {"en": "Demo\\"}}},
             ]
             for raw in invalid_cases:
                 with self.subTest(raw=raw), self.assertRaises(ValueError):
@@ -230,8 +242,27 @@ class StandaloneConfigTest(unittest.TestCase):
                         raw,
                         root,
                         default_roots=("en", "ru"),
-                        reserved_routes=("en", "ru", "playground"),
+                        reserved_routes=("en", "ru", "pt-BR", "playground"),
                     )
+
+            # Hybrid symlink alias scenes -> templates must be rejected.
+            (root / "scenes_alias").symlink_to(root / "visualizations", target_is_directory=True)
+            with self.assertRaises(ValueError):
+                parse_visualizations(
+                    {"scenes": "scenes_alias", "templates": "visualizations", "roots": ["en"]},
+                    root,
+                )
+
+            # Standalone-only mode ignores unconfigured default templates/traces paths.
+            with tempfile.TemporaryDirectory() as outside:
+                (root / ".cache").symlink_to(outside, target_is_directory=True)
+                (root / "demos").mkdir()
+                standalone = parse_visualizations(
+                    {"scenes": "demos", "roots": ["en"]},
+                    root,
+                )
+                self.assertFalse(standalone.tracer)
+                self.assertEqual(standalone.scenes, "demos")
 
 
 class StandaloneValidationAndLinksTest(unittest.TestCase):
@@ -317,6 +348,65 @@ class StandaloneValidationAndLinksTest(unittest.TestCase):
         errors = validate(self.root, self.config)
         self.assertTrue(any("escapes" in e for e in errors), errors)
 
+    def test_case_mismatch_root_absolute_assets_symlink_cycles_hidden_targets_and_dupes(self):
+        # Case mismatch in src.
+        write(
+            self.root / "en/lesson.md",
+            '<!-- <visualization src="01_VEC.html"> -->\n<!-- </visualization> -->\n',
+        )
+        errors = validate(self.root, self.config)
+        self.assertTrue(any("case" in e for e in errors), errors)
+
+        # Case mismatch in local asset reference.
+        write(
+            self.root / "visualizations/grid/bad_case.html",
+            '<html><body><script src="./Grid.js"></script></body></html>\n',
+        )
+        write(
+            self.root / "en/lesson.md",
+            '<!-- <visualization src="grid/bad_case.html"> -->\n<!-- </visualization> -->\n',
+        )
+        errors = validate(self.root, self.config)
+        self.assertTrue(any("case mismatch" in e for e in errors), errors)
+        (self.root / "visualizations/grid/bad_case.html").unlink()
+
+        # Root-absolute asset reference rejected.
+        write(
+            self.root / "visualizations/root_abs.html",
+            '<html><body><script src="/visualizations/grid/grid.js"></script></body></html>\n',
+        )
+        write(
+            self.root / "en/lesson.md",
+            '<!-- <visualization src="root_abs.html"> -->\n<!-- </visualization> -->\n',
+        )
+        errors = validate(self.root, self.config)
+        self.assertTrue(any("relative path" in e for e in errors), errors)
+        (self.root / "visualizations/root_abs.html").unlink()
+
+        # Internal directory symlink cycle rejected cleanly (no infinite recursion).
+        cycle = self.root / "visualizations/grid/loop"
+        cycle.symlink_to(self.root / "visualizations", target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "cycle"):
+            list_scene_files(self.root / "visualizations")
+        cycle.unlink()
+
+        # Non-hidden symlink pointing to a hidden file rejected cleanly.
+        write(self.root / "visualizations/.secret.html", SIMPLE_SCENE)
+        alias = self.root / "visualizations/alias.html"
+        alias.symlink_to(self.root / "visualizations/.secret.html")
+        with self.assertRaisesRegex(ValueError, "hidden or skipped"):
+            list_scene_files(self.root / "visualizations")
+        alias.unlink()
+        (self.root / "visualizations/.secret.html").unlink()
+
+        # Case-folded duplicate filenames rejected cleanly (on case-sensitive FS).
+        dup = self.root / "visualizations/01_VEC.html"
+        write(dup, SIMPLE_SCENE)
+        if (self.root / "visualizations/01_vec.html").stat().st_ino != dup.stat().st_ino:
+            with self.assertRaisesRegex(ValueError, "case-folded duplicate"):
+                list_scene_files(self.root / "visualizations")
+            dup.unlink()
+
     def test_orphan_html_scene_fails_full_validate_but_shared_js_css_ok(self):
         write(self.root / "visualizations/unused.html", SIMPLE_SCENE)
         # Full validate reports unused HTML scenes.
@@ -399,17 +489,13 @@ class StandaloneValidationAndLinksTest(unittest.TestCase):
     def test_standalone_player_html_and_seo_description_skip(self):
         md = (
             '<!-- <visualization src="grid/index.html?mode=diag" '
-            'title="A < & > B" height="400"> -->\n<!-- </visualization> -->\n'
-        )
-        # Angle brackets are rejected in title; test safe special chars like &.
-        md = (
-            '<!-- <visualization src="grid/index.html?mode=diag" '
             'title="Rays & Grids" height="400"> -->\n<!-- </visualization> -->\n'
         )
         tag = scan_document(md).tags[0]
         html_line = standalone_player(tag, self.options, "/course/", "en", "deadbeef")
         self.assertNotIn("\n", html_line)
         self.assertIn('class="course-visualization-scene"', html_line)
+        self.assertIn('data-vis-fixed-size="1"', html_line)
         self.assertIn('href="/course/visualizations/grid/index.html?mode=diag"', html_line)
         self.assertIn(
             'src="/course/visualizations/grid/index.html?mode=diag&amp;embed=1&amp;lang=en&amp;v=deadbeef"',
@@ -417,11 +503,169 @@ class StandaloneValidationAndLinksTest(unittest.TestCase):
         )
         self.assertIn('style="height:400px"', html_line)
         self.assertIn("Rays &amp; Grids", html_line)
+        self.assertIn('[style*="aspect-ratio:"]', standalone_embed_css())
 
-        # SEO description must skip embedded visualization lines.
+        # Aspect-sized frames also carry data-vis-fixed-size="1".
+        aspect_tag = scan_document(
+            '<!-- <visualization src="01_vec.html" aspect="16/9"> -->\n<!-- </visualization> -->\n'
+        ).tags[0]
+        aspect_html = standalone_player(aspect_tag, self.options, "/", "en", "12345678")
+        self.assertIn('data-vis-fixed-size="1"', aspect_html)
+        self.assertIn('style="aspect-ratio:16 / 9"', aspect_html)
+
+        # SEO description strips embedded visualization markup while preserving inline prose.
         desc = derive_description("Vectors", html_line + "\n\nReal lesson summary here.\n")
         self.assertNotIn("Open standalone", desc)
         self.assertIn("Real lesson summary here.", desc)
+        inline_desc = derive_description(
+            "Vectors", f"Before embed {html_line} after embed.\n"
+        )
+        self.assertNotIn("Open standalone", inline_desc)
+        self.assertIn("Before embed", inline_desc)
+        self.assertIn("after embed.", inline_desc)
+
+    def test_runtime_embed_js_behavior(self):
+        """Execute standalone_embed_js in Node with a minimal DOM mock."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        harness = r"""
+const fs = require('fs');
+const assert = require('assert');
+const code = fs.readFileSync(process.argv[2], 'utf8');
+
+const winListeners = {};
+const docListeners = {};
+let mutationCb = null;
+
+function makeEl(attrs = {}) {
+  const listeners = {};
+  return {
+    ...attrs,
+    dataset: attrs.dataset || {},
+    style: attrs.style || {},
+    addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+    dispatch(type) { (listeners[type] || []).forEach((fn) => fn({ currentTarget: this })); },
+  };
+}
+
+function makeIframe(opts) {
+  const posted = [];
+  const iframeDoc = {
+    readyState: opts.readyState || 'complete',
+    URL: opts.url || 'https://example.test/visualizations/a.html',
+    documentElement: { dataset: {}, lang: 'en' },
+  };
+  const viewport = makeEl({ dataset: opts.fixed ? { visFixedSize: '1' } : {}, style: {} });
+  const figure = makeEl({ dataset: { visLang: opts.lang || 'ru' } });
+  const contentWindow = { postMessage(msg, origin) { posted.push({ msg, origin }); } };
+  const iframe = makeEl({
+    contentDocument: iframeDoc,
+    contentWindow,
+    posted,
+    viewport,
+    closest(sel) {
+      if (sel === '.course-visualization-scene') return figure;
+      if (sel === '.course-visualization-scene-viewport') return viewport;
+      if (sel === 'details') return opts.details || null;
+      return null;
+    },
+  });
+  return iframe;
+}
+
+const outerDetails = makeEl({ open: false, parentElement: null });
+const innerDetails = makeEl({ open: false, parentElement: { closest: (s) => (s === 'details' ? outerDetails : null) } });
+
+const visibleIframe = makeIframe({ lang: 'ru', details: outerDetails });
+const nestedHiddenIframe = makeIframe({ lang: 'ru', details: innerDetails });
+const lazyBlankIframe = makeIframe({ lang: 'en', url: 'about:blank' });
+const fixedIframe = makeIframe({ lang: 'en', fixed: true });
+
+outerDetails.querySelectorAll = () => [visibleIframe, nestedHiddenIframe];
+innerDetails.querySelectorAll = () => [nestedHiddenIframe];
+
+const allIframes = [visibleIframe, nestedHiddenIframe, lazyBlankIframe, fixedIframe];
+
+global.window = {
+  location: { origin: 'https://example.test' },
+  matchMedia: () => ({ matches: false }),
+  addEventListener(type, fn) { (winListeners[type] ||= []).push(fn); },
+};
+global.document = {
+  readyState: 'complete',
+  documentElement: { dataset: { theme: 'dark' }, lang: 'ru' },
+  querySelectorAll(sel) { return sel === '.course-visualization-scene-iframe' ? allIframes : []; },
+  addEventListener(type, fn) { (docListeners[type] ||= []).push(fn); },
+};
+global.MutationObserver = class {
+  constructor(cb) { mutationCb = cb; }
+  observe() {}
+};
+
+eval(code);
+
+// Initial bind syncs loaded non-blank frames and skips about:blank.
+assert.strictEqual(visibleIframe.contentDocument.documentElement.dataset.theme, 'dark');
+assert.strictEqual(visibleIframe.contentDocument.documentElement.lang, 'ru');
+assert.strictEqual(lazyBlankIframe.posted.length, 0);
+
+// Opening outer details notifies visibleIframe, NOT nestedHiddenIframe inside closed inner details.
+visibleIframe.posted.length = 0;
+nestedHiddenIframe.posted.length = 0;
+outerDetails.open = true;
+outerDetails.dispatch('toggle');
+assert.strictEqual(visibleIframe.posted.length, 1);
+assert.strictEqual(visibleIframe.posted[0].msg.type, 'course-visualization:visible');
+assert.strictEqual(nestedHiddenIframe.posted.length, 0);
+
+// Ready handshake triggers immediate theme sync.
+visibleIframe.posted.length = 0;
+winListeners.message.forEach((fn) => fn({
+  origin: 'https://example.test',
+  source: visibleIframe.contentWindow,
+  data: { type: 'course-visualization:ready' },
+}));
+assert.strictEqual(visibleIframe.posted.length, 1);
+assert.strictEqual(visibleIframe.posted[0].msg.type, 'course-visualization:theme');
+
+// Resize clamps height and respects fixed-height frames and origin checks.
+winListeners.message.forEach((fn) => fn({
+  origin: 'https://example.test',
+  source: visibleIframe.contentWindow,
+  data: { type: 'course-visualization:resize', height: 9999 },
+}));
+assert.strictEqual(visibleIframe.viewport.style.height, '2000px');
+
+winListeners.message.forEach((fn) => fn({
+  origin: 'https://evil.test',
+  source: visibleIframe.contentWindow,
+  data: { type: 'course-visualization:resize', height: 250 },
+}));
+assert.strictEqual(visibleIframe.viewport.style.height, '2000px');
+
+winListeners.message.forEach((fn) => fn({
+  origin: 'https://example.test',
+  source: fixedIframe.contentWindow,
+  data: { type: 'course-visualization:resize', height: 500 },
+}));
+assert.strictEqual(fixedIframe.viewport.style.height, undefined);
+
+// Theme mutation syncs light theme across loaded frames.
+document.documentElement.dataset.theme = 'light';
+mutationCb();
+assert.strictEqual(visibleIframe.contentDocument.documentElement.dataset.theme, 'light');
+"""
+        with tempfile.TemporaryDirectory() as td:
+            js_file = Path(td) / "embed.js"
+            harness_file = Path(td) / "harness.js"
+            js_file.write_text(standalone_embed_js(), encoding="utf-8")
+            harness_file.write_text(harness, encoding="utf-8")
+            proc = subprocess.run(
+                [node, str(harness_file), str(js_file)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_broken_site_links_checks_both_heading_and_built_scene_file(self):
         page = "https://collisions.curmanschii.top/en/lesson/"
@@ -569,7 +813,6 @@ class StandaloneEndToEndTest(unittest.TestCase):
         # 6. site build (mocked npm) writes built-in runtime CSS/JS and head entries.
         site_out = Path(self.tmp.name) / "site-out"
         from publishing.site import run_site_build
-        import argparse
         with mock.patch("publishing.site.run_npm_build", return_value=(0, "ok")):
             rc = run_site_build(self.root, argparse.Namespace(out=str(site_out), check=False))
         self.assertEqual(rc, 0)
@@ -584,6 +827,48 @@ class StandaloneEndToEndTest(unittest.TestCase):
         )
         self.assertTrue((site_out / "public/visualizations/01_vector_decomposition.html").is_file())
         self.assertTrue((site_out / "public/visualizations/shared/theme.css").is_file())
+
+    def test_custom_scenes_route_and_direct_projection_error_paths(self):
+        self._make_standalone_course(pages_url="https://collisions.curmanschii.top")
+        cfg_path = self.root / "course-publishing.json"
+        cfg = cfg_path.read_text(encoding="utf-8").replace(
+            '"scenes": "visualizations"',
+            '"scenes": "visualizations", "scenes_route": "demos/interactive"',
+        )
+        cfg_path.write_text(cfg, encoding="utf-8")
+        self.assertEqual(
+            run_publish("metadata", "generate", "--course-repo", str(self.root)).returncode, 0
+        )
+
+        # Projection build uses custom scenes_route.
+        proj = run_publish(
+            "projection", "build", "--course-repo", str(self.root), "--out", str(self.out)
+        )
+        self.assertEqual(proj.returncode, 0, proj.stdout + proj.stderr)
+        projected = read_projected(self.out, "en/vectors")
+        self.assertIn('href="/demos/interactive/01_vector_decomposition.html"', projected)
+        self.assertTrue(
+            (self.out / "public/demos/interactive/01_vector_decomposition.html").is_file()
+        )
+
+        # Direct projection build --check catches escaping symlink in scenes without crashing.
+        with tempfile.TemporaryDirectory() as outside:
+            (Path(outside) / "x.js").write_text("x", encoding="utf-8")
+            bad_link = self.root / "visualizations/escape.js"
+            bad_link.symlink_to(Path(outside) / "x.js")
+            chk = run_publish("projection", "build", "--check", "--course-repo", str(self.root))
+            self.assertEqual(chk.returncode, 1)
+            self.assertIn("escapes", chk.stderr)
+            self.assertNotIn("Traceback", chk.stderr)
+            bad_link.unlink()
+
+        # Direct projection build catches missing local asset inside a scene.
+        (self.root / "visualizations/02_grid/grid.js").unlink()
+        broken = run_publish("projection", "build", "--check", "--course-repo", str(self.root))
+        self.assertEqual(broken.returncode, 1)
+        self.assertIn("cannot embed standalone visualization", broken.stderr)
+        self.assertIn("missing local asset", broken.stderr)
+        self.assertNotIn("Traceback", broken.stderr)
 
     def test_hybrid_course_supports_both_cpp_traces_and_standalone_scenes(self):
         init_repo_with_origin(self.root, "https://github.com/O/R.git")
