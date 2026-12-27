@@ -537,6 +537,16 @@ class StandaloneValidationAndLinksTest(unittest.TestCase):
         self.assertIn("Before embed", inline_desc)
         self.assertIn("after embed.", inline_desc)
 
+    def test_hint_script_is_added_at_the_end_of_every_scene(self):
+        from publishing.visualization_scenes import _with_hint_script
+        page = "<html><body><script>'</body>'</script><p>x</p></BODY></html>"
+        for dest, up in (("viz/a.html", "../"), ("viz/sub/a.html", "../../")):
+            head, _, tail = _with_hint_script(page, dest).partition(
+                f'<script src="{up}site-assets/{RUNTIME_ASSET_DIR}/visualizations-hint.js?v=')
+            self.assertEqual(head, page[:page.index("</BODY>")])
+            self.assertTrue(tail.endswith(" defer></script>\n</BODY></html>"))
+        self.assertIn("visualizations-hint.js", _with_hint_script("<p>no body tag", "viz/a.html"))
+
     def test_runtime_embed_js_behavior(self):
         """Execute standalone_embed_js in Node with a minimal DOM mock."""
         node = shutil.which("node")

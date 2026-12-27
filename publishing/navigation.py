@@ -17,6 +17,7 @@ Root redirects require the configured root lesson's committed slug.
 
 from __future__ import annotations
 
+import sys
 import urllib.parse
 
 from .options import NavigationOptions
@@ -427,6 +428,14 @@ def build_sidebars(nav: list[dict], config) -> dict[str, list]:
 def _build_one_locale(entries: list[dict], lang: str, config=None) -> list:
     rest_to_entry, all_groups = _locale_rest_map(entries)
 
+    def lesson_link(e: dict) -> dict:
+        # SITE-16: numbered labs prefixed, all others plain.
+        return {
+            "label": lab_display_label(
+                e["slug"], e.get("source", ""), e.get("title", ""), config),
+            "slug": e["slug"],
+        }
+
     def build_group(group_rest: str) -> list:
         # Index lesson for this group.
         index_entry = rest_to_entry.get(group_rest) if group_rest else None
@@ -442,23 +451,9 @@ def _build_one_locale(entries: list[dict], lang: str, config=None) -> list:
                 "label": index_label(lang, config),
                 "slug": index_entry["slug"],
             })
-        for e in lessons:
-            # Skip entries that are themselves groups with children?
-            # An ordinary lesson rest could also be a group path (index
-            # with children) -- but then it would be the index (rest ==
-            # group). Since r != group_rest here, and rest_to_entry has
-            # this rest, if it also has children it is both lesson and
-            # group; that only happens for index rests, which are handled
-            # as index, not ordinary. So ordinary rests never equal a
-            # group with children except via unelected edge (already
-            # separated). Safe to emit as link.
-            # SITE-16: numbered labs prefixed, all others plain; Overview
-            # index links above keep Overview/Обзор with no number.
-            items.append({
-                "label": lab_display_label(
-                    e["slug"], e.get("source", ""), e.get("title", ""), config),
-                "slug": e["slug"],
-            })
+        # An ordinary rest is never itself a group here: index rests are
+        # emitted as the group's Overview link above.
+        items.extend(lesson_link(e) for e in lessons)
         for label, g in labelled:
             items.append({
                 "label": label,
@@ -474,12 +469,15 @@ def _build_one_locale(entries: list[dict], lang: str, config=None) -> list:
         key=lambda s: (0, subject_order.index(s))
         if s in subject_order else (1, s.casefold(), s),
     )
-    # Ensure fixed subjects appear even when empty? Only include groups
-    # that actually exist (no synthetic listing, SITE-10).
-    sidebar: list = []
+    # SITE-17: lessons directly in the language root are plain links
+    # ahead of the groups. A root lesson with children is a group index
+    # and is listed inside its group instead.
+    unelected, ordinary = _split_direct_lessons("", rest_to_entry)
+    sidebar: list = [
+        lesson_link(e) for e in unelected + ordinary
+        if strip_lang(e["slug"]) not in all_groups
+    ]
     for sub in top_subs:
-        if sub not in all_groups:
-            continue
         sidebar.append({
             "label": group_label(sub, rest_to_entry, lang, config),
             "collapsed": True,
@@ -716,7 +714,18 @@ def build_starlight_sidebar(per_locale: dict[str, list],
                 if "items" in x:
                     walk(x["items"], _lang)
         walk(per_locale.get(lang, []))
-    for rest in sorted(extras):
+    # SITE-17 exception: Starlight fails the build on a sidebar slug the
+    # default locale does not publish, so such root lessons are left out.
+    root_only = {
+        strip_lang(x["slug"])
+        for lang in others
+        for x in per_locale.get(lang, [])
+        if "slug" in x and strip_lang(x["slug"]) in extras
+    }
+    for rest in sorted(root_only):
+        print(f"warning: root lesson {rest!r} has no {default!r} version; "
+              "not listed in the sidebar (SITE-17)", file=sys.stderr)
+    for rest in sorted(set(extras) - root_only):
         labels = extras[rest]
         # Lab rest check via a dummy language prefix (SITE-11 shape).
         if is_lab_slug(f"{default}/{rest}", config):
@@ -728,9 +737,9 @@ def build_starlight_sidebar(per_locale: dict[str, list],
             trans = {l: labels[l] for l in ordered_langs[1:]}
             if trans:
                 item["translations"] = trans
-            merged.append(item)
         else:
-            merged.append({"slug": rest})
+            item = {"slug": rest}
+        merged.append(item)
 
     pg = getattr(config, "playground", None)
     if pg is not None:
