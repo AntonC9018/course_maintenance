@@ -34,6 +34,7 @@ from .visualization_tags import MAX_HEIGHT, MIN_HEIGHT, SKIP_SCENE_ENTRIES, Tag
 RUNTIME_ASSET_DIR = '_course-maintenance'
 RUNTIME_CSS_NAME = 'visualizations-embed.css'
 RUNTIME_JS_NAME = 'visualizations-embed.js'
+RUNTIME_HINT_NAME = 'visualizations-hint.js'
 
 STANDALONE_OPEN_LABELS = {
     'en': 'Open standalone ↗',
@@ -509,11 +510,27 @@ def _version_scene_html_assets(
     return ''.join(out)
 
 
+def standalone_hint_js() -> str:
+    """Script inside each scene that suggests dragging or tapping its marked elements."""
+    return (Path(__file__).parent / 'assets' / RUNTIME_HINT_NAME).read_text(encoding='utf-8')
+
+
+def _with_hint_script(html_text: str, dest_rel: str) -> str:
+    """Load the hint runtime at the end of a copied scene; ``dest_rel`` is its site path."""
+    up = '../' * dest_rel.count('/')
+    digest = short_bytes_hash(standalone_hint_js().encode('utf-8'))
+    script = (f'<script src="{up}{PUBLIC_DIR}/{RUNTIME_ASSET_DIR}/{RUNTIME_HINT_NAME}?v={digest}" '
+              'defer></script>\n')
+    end = html_text.lower().rfind('</body>')
+    return html_text + script if end < 0 else html_text[:end] + script + html_text[end:]
+
+
 def copy_standalone_scenes(options: VisualizationOptions, repo: Path, public: Path) -> None:
     """Copy configured standalone visualization scene files into ``public/<scenes_route>/``.
 
     Local relative asset URLs inside copied ``.html`` scenes are cache-busted with
     ``?v=<short-hash>`` so updated JS/CSS/images refresh immediately after deployment.
+    They also load the built-in hint runtime.
     """
     if options.scenes is None:
         return
@@ -532,7 +549,8 @@ def copy_standalone_scenes(options: VisualizationOptions, repo: Path, public: Pa
             versioned = _version_scene_html_assets(
                 html_text, scenes_dir, src_abs, rel, hash_cache
             )
-            target.write_text(versioned, encoding='utf-8')
+            dest_rel = target.relative_to(public).as_posix()
+            target.write_text(_with_hint_script(versioned, dest_rel), encoding='utf-8')
         else:
             target.write_bytes(src_abs.read_bytes())
 
@@ -729,6 +747,7 @@ def write_standalone_runtime_assets(public: Path) -> None:
     target_dir.mkdir(parents=True, exist_ok=True)
     (target_dir / RUNTIME_CSS_NAME).write_text(standalone_embed_css(), encoding='utf-8')
     (target_dir / RUNTIME_JS_NAME).write_text(standalone_embed_js(), encoding='utf-8')
+    (target_dir / RUNTIME_HINT_NAME).write_text(standalone_hint_js(), encoding='utf-8')
 
 
 def standalone_head_entries(base: str) -> list[dict]:

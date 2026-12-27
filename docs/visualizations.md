@@ -112,7 +112,8 @@ visualizations/
 ```
 
 All non-hidden files under `scenes` (skipping dotfiles, `node_modules`, and `__pycache__`) are
-copied verbatim into `public/<scenes_route>/` and served from `<site-base>/<scenes_route>/`.
+copied into `public/<scenes_route>/` and served from `<site-base>/<scenes_route>/`. Only `.html`
+files change on the way: they get versioned asset URLs and the interaction hint script.
 
 Authoring rules for scenes:
 
@@ -152,6 +153,14 @@ Scenes work out of the box with zero boilerplate, and may optionally integrate w
 - **Visibility inside `<details>`**: when an ancestor `<details>` opens, the host posts
   `{ type: "course-visualization:visible", theme, lang }` so canvases initialized while hidden can
   measure and redraw.
+- **Interaction hint**: a reader who looks at a scene for 6 seconds without scrolling or touching
+  anything sees a hand act out what can be done. Mark elements with `data-hint="drag"` or
+  `data-hint="tap"`, and the one to demonstrate with `data-hint-first`. During a drag the element
+  receives `visualization-hint` events with `detail: {phase, dx, dy}` (`"start"`, `"move"`,
+  `"end"`; px from its position at the start), so the scene can move it along. Tapping is only
+  suggested once the reader has dragged something. Doing it once, or seeing it 3 times, ends the
+  hint on all scenes of the site (`localStorage`, key `course-visualization-hints`). Scenes without
+  these attributes never show a hint.
 
 ## C++ execution trace tags and source lookup
 
