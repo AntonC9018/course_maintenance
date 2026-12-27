@@ -62,12 +62,16 @@ from .site_assets import (
     copy_site_assets,
     find_start_tags,
     head_entries,
-    head_js,
     set_start_tag_attr,
     short_bytes_hash,
     version_html_asset_urls,
 )
 from .visualization_config import contained_path
+from .visualization_scenes import (
+    copy_standalone_scenes,
+    standalone_head_entries,
+    write_standalone_runtime_assets,
+)
 
 PINNED_VERSIONS = {
     # Proven by the compatibility suite (representative lessons with
@@ -256,15 +260,14 @@ def generate_astro_config(config, identity, starlight_sidebar,
         f"    {json.dumps(k)}: {json.dumps(base_prefix + v)}"
         for k, v in sorted(redirects.items()))
     pg = getattr(config, "playground", None)
-    if pg is None:
-        head_rendered = head_js(config.site_assets, base, config.course_repo)
-    else:
+    vis = getattr(config, "visualizations", None)
+    entries = list(head_entries(config.site_assets, base, config.course_repo))
+    if pg is not None:
         pg_url = base_prefix + "/" + pg.route.strip("/") + "/"
-        entries = [
-            *head_entries(config.site_assets, base, config.course_repo),
-            {"tag": "meta", "attrs": {"name": "cv-playground-url", "content": pg_url}},
-        ]
-        head_rendered = json.dumps(entries, ensure_ascii=False)
+        entries.append({"tag": "meta", "attrs": {"name": "cv-playground-url", "content": pg_url}})
+    if vis is not None and vis.scenes is not None:
+        entries.extend(standalone_head_entries(base))
+    head_rendered = json.dumps(entries, ensure_ascii=False)
     lines = [
         "import { defineConfig } from 'astro/config';",
         "import starlight from '@astrojs/starlight';",
@@ -509,6 +512,10 @@ def write_site_project(out_dir: Path, files: dict[str, str], copy_list,
             config.google_site_verification).items():
         (public / name).write_text(content, encoding="utf-8")
     copy_site_assets(config.site_assets, config.course_repo, public)
+    vis = getattr(config, "visualizations", None)
+    if vis is not None and vis.scenes is not None:
+        copy_standalone_scenes(vis, config.course_repo, public)
+        write_standalone_runtime_assets(public)
     pg = getattr(config, "playground", None)
     if pg is not None:
         _copy_playground_files(pg, config.course_repo, public)
@@ -1189,7 +1196,7 @@ def run_site_build(course_repo: Path, args) -> int:
         write_site_project(out_resolved, augmented, copy_list, nav,
                            per_locale, lab_sequences, config, identity,
                            starlight_sidebar, redirects)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         print(f"error: cannot write site project to {out_resolved}: {exc}; "
               f"operation: site build", file=sys.stderr)
         return 1

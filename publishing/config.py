@@ -453,13 +453,31 @@ def load_config(course_repo: Path | str) -> PublishingConfig:
 
     try:
         ci, deployment, smoke, navigation, slug_overrides, backlink_labels, maintenance = parse_options(raw, repo, codes)
-        visualizations = parse_visualizations(raw.get("visualizations"), repo)
         site_assets = parse_site_assets(raw.get("site_assets"), repo)
         playground = parse_playground(raw.get("playground"), repo, codes)
+        reserved_routes = tuple(l.code for l in languages) + (
+            (playground.route,) if playground is not None else ()
+        )
+        visualizations = parse_visualizations(
+            raw.get("visualizations"),
+            repo,
+            default_roots=tuple(l.root for l in languages),
+            reserved_routes=reserved_routes,
+        )
         google_site_verification = parse_google_site_verification(
             raw.get("google_site_verification"))
     except ValueError as exc:
         raise _fail(str(exc), path=cfg_path) from exc
+
+    if visualizations is not None:
+        if visualizations.scenes is not None:
+            check_exact_resolution(
+                repo, visualizations.scenes, kind="visualizations.scenes", config_path=cfg_path
+            )
+        for vroot in visualizations.roots:
+            check_exact_resolution(
+                repo, vroot, kind="visualizations.roots", config_path=cfg_path
+            )
 
     return PublishingConfig(
         version=1,
