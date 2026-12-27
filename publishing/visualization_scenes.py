@@ -20,7 +20,14 @@ import posixpath
 import unicodedata
 import urllib.parse
 
-from .site_assets import PUBLIC_DIR, SHORT_HASH_LEN, find_start_tags, short_bytes_hash
+from .site_assets import (
+    PUBLIC_DIR,
+    SHORT_HASH_LEN,
+    _parse_start_tag_parts,
+    find_start_tags,
+    short_bytes_hash,
+    short_content_hash,
+)
 from .visualization_config import VisualizationOptions, contained_path
 from .visualization_tags import MAX_HEIGHT, MIN_HEIGHT, SKIP_SCENE_ENTRIES, Tag
 
@@ -207,6 +214,10 @@ def check_scene_file(repo: Path, options: VisualizationOptions, src: str) -> lis
     if not html_text.strip():
         return [f'scene file is empty: {options.scenes}/{src}']
     errors: list[str] = []
+    if find_start_tags(html_text, lambda tag, _attrs: tag == 'base'):
+        errors.append(
+            f'scene {src!r}: <base> tags are not supported; use explicit relative asset paths'
+        )
     for ref in _local_asset_refs(html_text):
         _path, err = _resolve_local_asset(scenes_dir, scene_file, ref, scene_rel=src)
         if err:
@@ -424,16 +435,106 @@ def standalone_player(
     )
 
 
+def _version_scene_html_assets(
+    html_text: str,
+    scenes_dir: Path,
+    scene_file: Path,
+    scene_rel: str,
+    hash_cache: dict[Path, str],
+) -> str:
+    """Append ``?v=<short-hash>`` to local relative asset URLs in a copied scene HTML file."""
+    tags = find_start_tags(
+        html_text,
+        lambda tag, _attrs: tag in {'script', 'link', 'img', 'source'},
+    )
+    if not tags:
+        return html_text
+    out: list[str] = []
+    cursor = 0
+    for tag_info in tags:
+        target_attr = 'href' if tag_info.tag == 'link' else 'src'
+        if tag_info.tag == 'link':
+            attr_map = {k.lower(): (v or '') for k, v in tag_info.attrs}
+            rels = set(attr_map.get('rel', '').lower().split())
+            if not (rels & {'stylesheet', 'modulepreload', 'preload', 'icon'}):
+                continue
+        parsed = _parse_start_tag_parts(tag_info.raw, self_closing=tag_info.self_closing)
+        if parsed is None:
+            continue
+        prefix, attrs_slice, closing, spans = parsed
+        edits: list[tuple[int, int, str]] = []
+        for attr_start, attr_end, name, quote, val in spans:
+            if name.lower() != target_attr or val is None:
+                continue
+            cleaned = html.unescape(val).strip()
+            if (not cleaned or cleaned.startswith('#') or cleaned.startswith('/')
+                    or cleaned.lower().startswith(_EXTERNAL_SCHEMES)):
+                continue
+            asset_path, err = _resolve_local_asset(
+                scenes_dir, scene_file, cleaned, scene_rel=scene_rel
+            )
+            if asset_path is None or err is not None:
+                continue
+            if asset_path not in hash_cache:
+                hash_cache[asset_path] = short_content_hash(asset_path)
+            digest = hash_cache[asset_path]
+            before_frag, frag_sep, frag = cleaned.partition('#')
+            path_part, query_sep, query_part = before_frag.partition('?')
+            if query_sep and query_part:
+                kept = [
+                    (k, v)
+                    for k, v in urllib.parse.parse_qsl(query_part, keep_blank_values=True)
+                    if k.lower() != 'v'
+                ]
+                kept.append(('v', digest))
+                new_url = f'{path_part}?{urllib.parse.urlencode(kept)}'
+            else:
+                new_url = f'{path_part}?v={digest}'
+            if frag_sep:
+                new_url += f'#{frag}'
+            q = quote or '"'
+            escaped_url = html.escape(new_url, quote=True)
+            edits.append((attr_start, attr_end, f'{name}={q}{escaped_url}{q}'))
+        if not edits:
+            continue
+        rebuilt_attrs = attrs_slice
+        for attr_start, attr_end, replacement in reversed(edits):
+            rebuilt_attrs = rebuilt_attrs[:attr_start] + replacement + rebuilt_attrs[attr_end:]
+        out.append(html_text[cursor:tag_info.start])
+        out.append(f'{prefix}{rebuilt_attrs}{closing}')
+        cursor = tag_info.end
+    if not out:
+        return html_text
+    out.append(html_text[cursor:])
+    return ''.join(out)
+
+
 def copy_standalone_scenes(options: VisualizationOptions, repo: Path, public: Path) -> None:
-    """Copy configured standalone visualization scene files into ``public/<scenes_route>/``."""
+    """Copy configured standalone visualization scene files into ``public/<scenes_route>/``.
+
+    Local relative asset URLs inside copied ``.html`` scenes are cache-busted with
+    ``?v=<short-hash>`` so updated JS/CSS/images refresh immediately after deployment.
+    """
     if options.scenes is None:
         return
     scenes_dir = scene_root(repo, options)
     dest_root = public / Path(*options.scenes_route.strip('/').split('/'))
+    hash_cache: dict[Path, str] = {}
     for src_abs, rel in list_scene_files(scenes_dir):
         target = dest_root / Path(*rel.split('/'))
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(src_abs.read_bytes())
+        if rel.endswith('.html'):
+            try:
+                html_text = src_abs.read_text(encoding='utf-8')
+            except UnicodeDecodeError:
+                target.write_bytes(src_abs.read_bytes())
+                continue
+            versioned = _version_scene_html_assets(
+                html_text, scenes_dir, src_abs, rel, hash_cache
+            )
+            target.write_text(versioned, encoding='utf-8')
+        else:
+            target.write_bytes(src_abs.read_bytes())
 
 
 def standalone_embed_css() -> str:

@@ -116,8 +116,10 @@ copied verbatim into `public/<scenes_route>/` and served from `<site-base>/<scen
 
 Authoring rules for scenes:
 
-- Use **relative** asset paths (`./grid.js`, `../shared/theme.css`) so scenes work identically on
-  custom domains (`/`), GitHub Pages subpaths (`/<repo>/`), and local previews.
+- Use **relative** asset paths (`./grid.js`, `../shared/theme.css`) without `<base>` tags so
+  scenes work identically on custom domains (`/`), GitHub Pages subpaths (`/<repo>/`), and local
+  previews. Copied `.html` scenes automatically append `?v=<hash>` cache busters to local relative
+  `<script>`, `<link>`, `<img>`, and `<source>` URLs.
 - Every `.html` file inside `visualizations.scenes` must be referenced by at least one lesson tag;
   unused `.html` files fail full validation. Shared `.js`, `.css`, `.svg`, and image assets are
   never flagged as orphans.

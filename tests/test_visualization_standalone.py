@@ -383,6 +383,19 @@ class StandaloneValidationAndLinksTest(unittest.TestCase):
         self.assertTrue(any("relative path" in e for e in errors), errors)
         (self.root / "visualizations/root_abs.html").unlink()
 
+        # <base> tag inside scene HTML rejected cleanly.
+        write(
+            self.root / "visualizations/with_base.html",
+            '<html><head><base href="./shared/"></head><body></body></html>\n',
+        )
+        write(
+            self.root / "en/lesson.md",
+            '<!-- <visualization src="with_base.html"> -->\n<!-- </visualization> -->\n',
+        )
+        errors = validate(self.root, self.config)
+        self.assertTrue(any("<base>" in e for e in errors), errors)
+        (self.root / "visualizations/with_base.html").unlink()
+
         # Internal directory symlink cycle rejected cleanly (no infinite recursion).
         cycle = self.root / "visualizations/grid/loop"
         cycle.symlink_to(self.root / "visualizations", target_is_directory=True)
@@ -808,6 +821,11 @@ class StandaloneEndToEndTest(unittest.TestCase):
         self.assertNotIn("<!-- <visualization", projected)
         self.assertTrue((self.out / "public/visualizations/01_vector_decomposition.html").is_file())
         self.assertTrue((self.out / "public/visualizations/02_grid/grid.js").is_file())
+        copied_grid_html = (self.out / "public/visualizations/02_grid/index.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("../shared/theme.css?v=", copied_grid_html)
+        self.assertIn("./grid.js?v=", copied_grid_html)
         self.assertFalse((self.out / "public/visualizations/.hidden_ignore.html").exists())
 
         # 6. site build (mocked npm) writes built-in runtime CSS/JS and head entries.
