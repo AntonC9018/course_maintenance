@@ -6,6 +6,8 @@ TemporaryDirectory; never mutates live checkouts. Stdlib-only; npm is
 mocked (no network/toolchain required for unit tests).
 """
 
+import contextlib
+import io
 import json
 import subprocess
 import tempfile
@@ -179,6 +181,52 @@ class TestFixedLabels(unittest.TestCase):
         self.assertEqual(FIXED_LABELS["dsa"]["ru"],
                          "Структуры данных и алгоритмы")
         self.assertEqual(FIXED_LABELS["labs"]["ru"], "Лабораторные работы")
+
+
+class TestRootLevelLessons(unittest.TestCase):
+    """Lessons directly in the language root are listed (SITE-17)."""
+
+    FILES = {
+        "en/01_intro.md": "# Intro\n",
+        "en/02_lab_vectors.md": "# Lab 1\n",
+        "en/04_cpp/01_deep.md": "# Deep\n",
+        "en/08_dsa/01_arrays.md": "# Arrays\n",
+        "ru/01_intro.md": "# Введение\n",
+        "ru/03_only_ru.md": "# Только\n",
+        "ru/04_cpp/01_deep.md": "# Глубже\n",
+    }
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "course"
+        cfg = dict(BASE_CONFIG, root_lesson="en/01_intro.md")
+        make_repo(self.root, dict(self.FILES), cfg)
+        self.config, _identity, _final, _files, _copies, self.nav = \
+            load_nav(self.root)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_top_links_in_source_order_before_groups(self):
+        from publishing.navigation import build_sidebars
+        en = build_sidebars(self.nav, self.config)["en"]
+        self.assertEqual(
+            [(n["label"], n.get("slug")) for n in en],
+            [("Intro", "en/intro"), ("Lab 1", "en/lab-vectors"),
+             ("C++", None), ("Data Structures and Algorithms", None)])
+
+    def test_starlight_omits_root_lesson_missing_in_default_locale(self):
+        # Starlight would fail the build on a slug "en" does not publish.
+        from publishing.navigation import (
+            build_sidebars, build_starlight_sidebar)
+        per_locale = build_sidebars(self.nav, self.config)
+        self.assertIn("ru/only-ru", [n.get("slug") for n in per_locale["ru"]])
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            sidebar = build_starlight_sidebar(per_locale, self.config)
+        self.assertEqual(sidebar[:2],
+                         [{"slug": "intro"}, {"slug": "lab-vectors"}])
+        self.assertTrue(all("items" in n for n in sidebar[2:]))
+        self.assertIn("only-ru", err.getvalue())
 
 
 class TestSidebarGeneration(unittest.TestCase):
