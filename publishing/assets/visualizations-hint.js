@@ -5,20 +5,16 @@
    While a drag is acted out, the element gets "visualization-hint" events with detail {phase, dx, dy}
    (phase "start" | "move" | "end", offsets in px from where it was), so it can follow the hand.
 
-   Readers who drag or tap by themselves never see the hint again, on any scene of the site. */
+   A page shows at most one hint, however many scenes it embeds. Readers who drag or tap by themselves
+   never see that hint again, on any scene of the site. */
 (() => {
   const STORAGE_KEY = "course-visualization-hints"; // {drag: times shown, tap: times shown}
   const MAX_SHOWN = 3;      // doing it once also counts as this many
   const KINDS = ["drag", "tap"]; // tapping is suggested only to readers who know dragging
-  const STARE = 6000;       // ms of looking without scrolling or touching anything
+  const STARE = 4000;       // ms of looking without scrolling or touching anything
   const REACH = 56;         // px the hand drags
   const CYCLES = 2;
   const CYCLE = { drag: 2800, tap: 1700 }; // ms
-  const TEXTS = {
-    en: { drag: "Drag me", tap: "Tap me" },
-    ru: { drag: "Перетащи меня", tap: "Нажми на меня" },
-    ro: { drag: "Trage-mă", tap: "Apasă-mă" },
-  };
   const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   let shown = {}; // also the fallback when storage is blocked
@@ -30,14 +26,18 @@
   };
   const count = (kind) => Number(shown[kind]) || 0;
 
-  const triedHere = new Set(); // each kind once per page load
+  // The lesson page when embedded, so that all its scenes share one hint per page load.
+  let page = window;
+  try { if (parent.document) page = parent; } catch {}
+  const SHOWN = "visualizationHintShown";
   function next() {
+    if (page[SHOWN]) return null;
     load();
     for (const kind of KINDS) {
       const all = `[data-hint="${kind}"]`;
       const target = document.querySelector(`${all}[data-hint-first]`) ?? document.querySelector(all);
       if (!target) continue;
-      if (count(kind) < MAX_SHOWN) return triedHere.has(kind) ? null : { kind, target };
+      if (count(kind) < MAX_SHOWN) return { kind, target };
     }
     return null;
   }
@@ -48,34 +48,29 @@
     .visualization-hint > * { position: absolute; left: 0; top: 0; }
     .visualization-hint .ring { width: 44px; height: 44px; margin: -22px; border: 3px solid var(--hint-tone); border-radius: 50%; }
     .visualization-hint svg { width: 40px; height: 40px; margin: -3px 0 0 -15px; transform-origin: 15px 3px;
-      filter: drop-shadow(0 2px 3px rgb(0 0 0 / .45)); }
-    .visualization-hint .text { font: 600 14px/1 system-ui, sans-serif; white-space: nowrap; padding: 8px 12px;
-      border-radius: 99px; color: #fff; background: #2f6fde; box-shadow: 0 2px 8px rgb(0 0 0 / .35); }`;
+      filter: drop-shadow(0 2px 3px rgb(0 0 0 / .45)); }`;
   const hand = `<svg viewBox="0 0 24 24"><path fill="#fff" stroke="#1b2130" stroke-width="1.3" stroke-linejoin="round"
     d="M9 2a2 2 0 0 1 2 2v7l6.5 1.4a2.5 2.5 0 0 1 2 2.9l-.9 4.7a2.5 2.5 0 0 1-2.4 2H10a3 3 0 0 1-2.3-1.1L3.3 15.6a1.7 1.7 0 0 1 2.5-2.3L7 14.4V4a2 2 0 0 1 2-2Z"/></svg>`;
   const ease = (t) => { t = Math.max(0, Math.min(1, t)); return t * t * (3 - 2 * t); };
   let running = null; // stops the hint; its argument says whether a dragged element goes back
 
   function play({ kind, target }) {
-    triedHere.add(kind);
+    page[SHOWN] = true;
     record(kind, count(kind) + 1);
     const overlay = document.createElement("div");
     overlay.className = "visualization-hint";
     overlay.setAttribute("aria-hidden", "true");
     overlay.style.setProperty("--hint-tone", "#5b95f5");
-    const texts = TEXTS[document.documentElement.lang.slice(0, 2)] ?? TEXTS.en;
-    overlay.innerHTML = `<style>${css}</style><div class="ring"></div>${hand}<div class="text">${texts[kind]}</div>`;
+    overlay.innerHTML = `<style>${css}</style><div class="ring"></div>${hand}`;
     document.body.append(overlay);
-    const ring = overlay.querySelector(".ring"), pointer = overlay.querySelector("svg"), text = overlay.querySelector(".text");
+    const ring = overlay.querySelector(".ring"), pointer = overlay.querySelector("svg");
 
     const box = target.getBoundingClientRect(), x = box.x + box.width / 2, y = box.y + box.height / 2;
     const toMiddle = x > innerWidth / 2 ? -1 : 1;
     const tell = (phase, dx = 0, dy = 0) => {
       if (kind === "drag") target.dispatchEvent(new CustomEvent("visualization-hint", { detail: { phase, dx, dy } }));
     };
-    const half = text.offsetWidth / 2, above = y - 76 > 4;
     const place = (el, px, py, scale = 1) => { el.style.transform = `translate(${px}px, ${py}px) scale(${scale})`; };
-    place(text, Math.max(4, Math.min(innerWidth - 2 * half - 4, x - half)), above ? y - 76 : y + 52);
 
     let frame = 0, began = 0;
     const length = CYCLES * CYCLE[kind];
@@ -128,7 +123,7 @@
       if (watched) observer.observe(watched); // reports back, which restarts the wait
       return;
     }
-    if (hint && inView && !document.hidden) timer = setTimeout(() => { if (!running) play(hint); }, STARE);
+    if (hint && inView && !document.hidden) timer = setTimeout(() => { if (!page[SHOWN]) play(hint); }, STARE);
   }
 
   const hintOf = (event) => event.target.closest?.("[data-hint]");
@@ -149,7 +144,7 @@
   }, true);
   const scrolled = () => { if (!running) restart(); };
   addEventListener("scroll", scrolled, { passive: true });
-  try { if (parent !== window) parent.addEventListener("scroll", scrolled, { passive: true }); } catch {}
+  if (page !== window) page.addEventListener("scroll", scrolled, { passive: true });
   document.addEventListener("visibilitychange", () => { if (document.hidden) running?.(); restart(); });
   restart();
 })();
