@@ -1,11 +1,17 @@
-"""Optional course-owned tracer policy, independent of the tracer's own toolchain."""
+"""Optional course-owned visualization policy for C++ traces and standalone web scenes."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
 
-FIELDS = frozenset({'templates', 'roots', 'shell', 'traces', 'labels'})
+FIELDS = frozenset({
+    'templates', 'roots', 'shell', 'traces', 'labels', 'scenes', 'scenes_route',
+})
+RESERVED_SCENE_ROUTES = frozenset({
+    'assets', 'mermaid', 'site-assets', '_astro', 'pagefind', '_pagefind',
+})
+_ROUTE_RE = re.compile(r'[a-z0-9][a-z0-9/-]*')
 
 
 @dataclass(frozen=True)
@@ -17,8 +23,14 @@ class VisualizationOptions:
     shell: str = 'visualizations'
     # Generated, content-addressed traces; cached by CI and never committed.
     traces: str = '.cache/visualizations'
-    # Site-link labels per template override, then per language: {"layout": {"en": "..."}}.
+    # Site-link labels per template override (or 'standalone'), then per language.
     labels: dict[str, dict[str, str]] = field(default_factory=dict)
+    # Optional directory holding standalone interactive HTML/JS/SVG scenes.
+    scenes: str | None = None
+    # Public route prefix under the site base for copied standalone scenes.
+    scenes_route: str = 'visualizations'
+    # Whether compiler-backed C++ trace generation is enabled.
+    tracer: bool = True
 
 
 def contained_path(repo: Path, value: str) -> Path:
@@ -34,7 +46,17 @@ def contained_path(repo: Path, value: str) -> Path:
     return target
 
 
-def parse_visualizations(raw: object, repo: Path) -> VisualizationOptions | None:
+def _paths_overlap(a: str, b: str) -> bool:
+    return a == b or a.startswith(b + '/') or b.startswith(a + '/')
+
+
+def parse_visualizations(
+    raw: object,
+    repo: Path,
+    *,
+    default_roots: tuple[str, ...] = (),
+    reserved_routes: tuple[str, ...] = (),
+) -> VisualizationOptions | None:
     if raw is None:
         return None
     if not isinstance(raw, dict):
@@ -42,12 +64,59 @@ def parse_visualizations(raw: object, repo: Path) -> VisualizationOptions | None
     unknown = set(raw) - FIELDS
     if unknown:
         raise ValueError('unknown visualizations fields: ' + ', '.join(sorted(unknown)))
-    roots = raw.get('roots')
-    if not isinstance(roots, list) or not roots or any(not isinstance(p, str) for p in roots):
-        raise ValueError('visualizations.roots must be a non-empty list of relative directories')
-    if len(roots) != len(set(roots)):
-        raise ValueError('visualizations.roots must not contain duplicates')
     defaults = VisualizationOptions()
+
+    scenes = raw.get('scenes')
+    if scenes is not None:
+        scenes_dir = contained_path(repo, scenes)
+        if not scenes_dir.is_dir():
+            raise ValueError(f'visualizations.scenes is not a directory: {scenes!r}')
+
+    if 'scenes_route' in raw:
+        if scenes is None:
+            raise ValueError('visualizations.scenes_route requires visualizations.scenes')
+        scenes_route = raw['scenes_route']
+        if (not isinstance(scenes_route, str) or not scenes_route
+                or scenes_route.strip() != scenes_route
+                or '\\' in scenes_route or scenes_route.startswith('/')
+                or scenes_route.endswith('/')
+                or any(part in {'', '.', '..'} for part in scenes_route.split('/'))
+                or not _ROUTE_RE.fullmatch(scenes_route)):
+            raise ValueError('visualizations.scenes_route must be a canonical lowercase route')
+    else:
+        scenes_route = defaults.scenes_route
+
+    if scenes is not None:
+        top_segment = scenes_route.split('/', 1)[0]
+        reserved = set(RESERVED_SCENE_ROUTES)
+        for route in reserved_routes:
+            norm = route.strip('/')
+            if norm:
+                reserved.add(norm)
+        if scenes_route in reserved or top_segment in RESERVED_SCENE_ROUTES:
+            raise ValueError(f'visualizations.scenes_route collides with a reserved route: {scenes_route!r}')
+        for route in reserved_routes:
+            norm = route.strip('/')
+            if norm and _paths_overlap(scenes_route, norm):
+                raise ValueError(
+                    f'visualizations.scenes_route {scenes_route!r} overlaps configured route {norm!r}'
+                )
+
+    has_tracer_fields = any(key in raw for key in ('templates', 'shell', 'traces'))
+    tracer = (scenes is None) or has_tracer_fields
+
+    if 'roots' in raw:
+        roots_raw = raw['roots']
+        if not isinstance(roots_raw, list) or not roots_raw or any(not isinstance(p, str) for p in roots_raw):
+            raise ValueError('visualizations.roots must be a non-empty list of relative directories')
+        if len(roots_raw) != len(set(roots_raw)):
+            raise ValueError('visualizations.roots must not contain duplicates')
+        roots = tuple(roots_raw)
+    elif scenes is not None and default_roots:
+        roots = tuple(default_roots)
+    else:
+        raise ValueError('visualizations.roots must be a non-empty list of relative directories')
+
     templates = raw.get('templates', defaults.templates)
     traces = raw.get('traces', defaults.traces)
     shell = raw.get('shell', defaults.shell)
@@ -56,6 +125,14 @@ def parse_visualizations(raw: object, repo: Path) -> VisualizationOptions | None
     labels = _parse_labels(raw.get('labels', {}))
     for value in [templates, traces, *roots]:
         contained_path(repo, value)
+    if tracer and scenes is not None:
+        if scenes == templates or templates.startswith(scenes + '/'):
+            raise ValueError(
+                'visualizations.scenes must not equal or contain visualizations.templates '
+                '(use a subdirectory such as visualizations/scenes)'
+            )
+        if _paths_overlap(scenes, traces):
+            raise ValueError('visualizations.scenes must not overlap visualizations.traces')
     for root in roots:
         # A mistyped root would match no lessons and silently check nothing.
         if not (repo / root).is_dir():
@@ -64,7 +141,16 @@ def parse_visualizations(raw: object, repo: Path) -> VisualizationOptions | None
         if any(root.startswith(other + '/') or other.startswith(root + '/')
                for other in roots[:i]):
             raise ValueError('visualizations.roots must not overlap')
-    return VisualizationOptions(templates, tuple(roots), shell, traces, labels)
+    return VisualizationOptions(
+        templates=templates,
+        roots=roots,
+        shell=shell,
+        traces=traces,
+        labels=labels,
+        scenes=scenes,
+        scenes_route=scenes_route,
+        tracer=tracer,
+    )
 
 
 def _parse_labels(raw: object) -> dict[str, dict[str, str]]:
