@@ -187,3 +187,21 @@ step outputs when `GITHUB_OUTPUT` is set. The shared workflow and composite
 action consume those outputs; course JSON does not duplicate toolchain
 versions. Course workflows retain only triggers, permissions, checkout,
 the local shared action call, and GitHub Pages artifact/deploy operations.
+
+## Pull-request previews
+
+`preview/build.sh` builds the site into `preview-site/` with links that stay inside the preview.
+A course connects it to Netlify with a `netlify.toml` at its root:
+
+```toml
+[build]
+command = "bash course_maintenance/preview/build.sh"
+publish = "preview-site"
+# Only pull requests are built here; GitHub Pages serves the public site.
+ignore = "test \"$CONTEXT\" != deploy-preview"
+
+[build.environment]
+NODE_VERSION = "22"
+```
+
+Courses with compiler-generated traces need their flake's toolchain, which Netlify does not have.
