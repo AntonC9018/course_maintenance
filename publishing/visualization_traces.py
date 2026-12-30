@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 
+from .video_notes import config_notes, note_visualizations
 from .visualization_config import VisualizationOptions, contained_path
 from .visualization_scenes import validate_standalone_tags
 from .visualization_tags import Tag, scan_document
@@ -32,7 +33,7 @@ class TaggedExample:
     tag: Tag
 
     def location(self, repo: Path) -> str:
-        return f'{self.path.relative_to(repo)}:{self.tag.line}: [VIS]'
+        return f'{self.path.resolve().relative_to(repo.resolve())}:{self.tag.line}: [VIS]'
 
 
 def markdown_files(
@@ -147,9 +148,13 @@ class Traces:
         self.errors: list[str] = []
         selected = None if selected_paths is None else {Path(p).resolve() for p in selected_paths}
         exclude = tuple(getattr(config, 'exclude', ()) or ())
-        for path in markdown_files(repo, self.options, exclude=exclude):
+        notes = {note.path: note for note in config_notes(repo, config)}
+        lessons = [path for path in markdown_files(repo, self.options, exclude=exclude)
+                   if path.resolve() not in notes]
+        for path in [*lessons, *sorted(notes)]:
             if selected is None or path.resolve() in selected:
-                scanned = scan_document(path.read_text(encoding='utf-8'), path.relative_to(repo))
+                scanned = scan_document(
+                    path.read_text(encoding='utf-8'), path.resolve().relative_to(repo.resolve()))
                 self.errors.extend(scanned.errors)
                 for tag in scanned.tags:
                     example = TaggedExample(path, tag)
@@ -160,9 +165,17 @@ class Traces:
                         self.examples.append(example)
         self.errors.extend(
             validate_standalone_tags(
-                repo, self.options, self.all_examples, check_orphans=check_orphans
+                repo, self.options,
+                [example for example in self.all_examples if example.path not in notes],
+                check_orphans=check_orphans
             )
         )
+        for path, note in notes.items():
+            examples = [example for example in self.all_examples if example.path == path]
+            if examples:
+                self.errors.extend(validate_standalone_tags(
+                    repo, note_visualizations(repo, config, note), examples,
+                    check_orphans=False))
 
     def path(self, example: TaggedExample) -> Path:
         assert self.store is not None, 'trace store requested when tracer is disabled'
@@ -207,7 +220,7 @@ class Traces:
     def _generate_one(self, source: Path, target: Path, example: TaggedExample) -> str | None:
         assert self.tracer is not None
         assert example.tag.source is not None
-        print(f'visualizations: tracing {example.path.relative_to(self.repo)}:'
+        print(f'visualizations: tracing {example.path.resolve().relative_to(self.repo.resolve())}:'
               f'{example.tag.line}', flush=True)
         source.write_text(example.tag.source.source + '\n', encoding='utf-8')
         try:

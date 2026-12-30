@@ -92,6 +92,34 @@ names belong in `route_sections`, not special cases in the algorithm.
 `backlink_labels` optionally overrides the source backlink text per
 configured language; English/Russian defaults remain.
 
+## Video notes
+
+`videos` publishes the notes of the course's videos:
+
+```json
+"videos": {
+  "root": "videos",
+  "route": "videos",
+  "link_labels": {"en": "notes", "ru": "конспект"}
+}
+```
+
+These are the defaults, so `"videos": {}` is enough. The directory may be missing until the
+first notes exist. It must not overlap a language root.
+
+- Every `notes.<language>.md` below `root` becomes a page when the site has that language.
+  Transcripts, research and other files under `internal/` are never published.
+- The page address is `/<language>/<route>/<course folder>/<YouTube ID>/`, lowercased, with the ID
+  from `internal/video.json`. Renumbering or renaming a video folder does not change it.
+- Notes are generated files. Metadata generation adds no `slug:` or backlink to them.
+  Notes with several H1 sections take the video's title as the page title.
+- `<visualization src="scene.html">` in notes means `internal/scenes/scene.html` of the same
+  video. The build copies those scenes into the site; do not copy them by hand.
+- On the site, a lesson's first link to a video is followed by a link to its notes in the same
+  language. Lesson sources stay unchanged.
+
+Name the sidebar groups with `navigation.group_labels`, using the route and course folder names.
+
 ## Site assets
 
 `site_assets` ships course-owned static files with the site and includes them on every page:

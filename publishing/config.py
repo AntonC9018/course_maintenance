@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .visualization_config import VisualizationOptions, parse_visualizations
+from .video_notes import VideoNotesOptions, parse_videos
 from .seo import parse_google_site_verification
 from .site_assets import SiteAssets, parse_site_assets
 from .options import (
@@ -40,7 +41,7 @@ ALLOWED_TOP_FIELDS = frozenset({
     "version", "default_language", "languages", "exclude",
     "route_sections", "site_title", "root_lesson", "peer_repositories",
 })
-OPTIONAL_TOP_FIELDS = frozenset({"ci", "deployment", "smoke", "navigation", "slug_overrides", "backlink_labels", "maintenance", "visualizations", "site_assets", "playground", "google_site_verification"})
+OPTIONAL_TOP_FIELDS = frozenset({"ci", "deployment", "smoke", "navigation", "slug_overrides", "backlink_labels", "maintenance", "visualizations", "site_assets", "playground", "google_site_verification", "videos"})
 ALLOWED_LANGUAGE_FIELDS = frozenset({"code", "root", "label"})
 ALLOWED_ROUTE_FIELDS = frozenset({"source", "destination"})
 
@@ -190,6 +191,7 @@ class PublishingConfig:
     site_assets: SiteAssets = field(default_factory=SiteAssets)
     playground: PlaygroundOptions | None = None
     google_site_verification: tuple[str, ...] = ()
+    videos: VideoNotesOptions | None = None
 
     def roots(self) -> dict[str, str]:
         return {l.code: l.root for l in self.languages}
@@ -464,6 +466,7 @@ def load_config(course_repo: Path | str) -> PublishingConfig:
             default_roots=tuple(l.root for l in languages),
             reserved_routes=reserved_routes,
         )
+        videos = parse_videos(raw.get("videos"), repo, languages)
         google_site_verification = parse_google_site_verification(
             raw.get("google_site_verification"))
     except ValueError as exc:
@@ -501,4 +504,5 @@ def load_config(course_repo: Path | str) -> PublishingConfig:
         site_assets=site_assets,
         playground=playground,
         google_site_verification=google_site_verification,
+        videos=videos,
     )
