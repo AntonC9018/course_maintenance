@@ -67,6 +67,13 @@ from maintenance.patterns import FENCE_RE, ORDERED_PATTERN
 
 from .metadata import BACKLINK_END, BACKLINK_START, split_frontmatter
 from .navigation import get_base
+from .video_notes import (
+    UNPUBLISHED_SCENE_SUFFIXES,
+    note_link_label,
+    note_visualizations,
+    scene_sources,
+    with_note_links,
+)
 
 _FIX_PROJECTION = "operation: projection build"
 _ATX_RE = re.compile(r'^(\s{0,3})(#{1,6})(?:\s+(.*))?$')
@@ -304,6 +311,8 @@ def validate_all_h1(course_repo, inventory) -> list[str]:
         _has_fm, _end, fm, rest, _all = _split(text)
         stripped = strip_backlink_lines(rest)
         fm_title = parse_title_value(fm) if _has_fm else None
+        if fm_title is None and lesson.note is not None:
+            fm_title = lesson.note.title
         _t, _b, err = resolve_title_and_body(stripped, fm_title)
         if err is not None:
             errors.append(
@@ -696,14 +705,20 @@ def collect_projection_data(course_repo: Path, config, identity,
         from .visualization_traces import TraceStore
         players = TraceStore(repo, vis)
     site_base = get_base(identity)
-    scene_hash_cache: dict[str, str] = {}
-    scene_check_cache: dict[str, list[str]] = {}
+    scene_hash_cache: dict[tuple, str] = {}
+    scene_check_cache: dict[tuple, list[str]] = {}
     if vis is not None and vis.scenes is not None:
         from .visualization_scenes import list_scene_files, scene_root
         try:
             list_scene_files(scene_root(repo, vis))
         except (ValueError, OSError) as exc:
             errors.append(f"{vis.scenes}: [VIS] {exc}")
+
+    note_urls: dict[str, dict[str, str]] = {}
+    for lesson in inventory.lessons:
+        if lesson.note is not None and lesson.repo_rel in final_slugs:
+            entry = link_index.lessons[str(lesson.source_path)]
+            note_urls.setdefault(lesson.language, {})[lesson.note.video_id] = entry.canonical_url
 
     for rel in sorted(final_slugs):
         lesson = by_rel.get(rel)
@@ -732,12 +747,18 @@ def collect_projection_data(course_repo: Path, config, identity,
             errors.append(e)
         if link_errors:
             continue
+        if lesson.note is None and note_urls.get(lesson.language):
+            rewritten = with_note_links(
+                rewritten, note_urls[lesson.language],
+                note_link_label(config.videos, lesson.language))
         has_fm2, _e2, fm2, rest2, _a2 = split_frontmatter(rewritten)
         # PROJ-2: single H1 derives the title and is stripped so the
         # frontmatter title stays the sole page H1 (no duplicate heading).
         # Multi-H1 lessons keep an explicit covering frontmatter title
         # and shift every heading down one level (previous behavior).
         fm_title = parse_title_value(fm2) if has_fm2 else None
+        if fm_title is None and lesson.note is not None:
+            fm_title = lesson.note.title
         title_resolved, destripped, h1_err = resolve_title_and_body(
             rest2, fm_title)
         if h1_err is not None:
@@ -762,7 +783,13 @@ def collect_projection_data(course_repo: Path, config, identity,
             if svg_rel not in mermaid_files:
                 mermaid_files[svg_rel] = svg_content
         converted = converted2
-        if vis is not None and any(rel == root or rel.startswith(root + '/') for root in vis.roots):
+        if lesson.note is not None:
+            page_vis = note_visualizations(repo, config, lesson.note)
+        elif vis is not None and any(rel == root or rel.startswith(root + '/') for root in vis.roots):
+            page_vis = vis
+        else:
+            page_vis = None
+        if page_vis is not None:
             # Last, so link and math rewriting never see the embedded visualizations.
             from .visualization_scenes import (
                 StandaloneSceneError,
@@ -780,20 +807,21 @@ def collect_projection_data(course_repo: Path, config, identity,
                 errors.extend(scan_errors)
                 continue
 
-            def _render_standalone(tag, _lang=lesson.language):
+            def _render_standalone(tag, _lang=lesson.language, vis=page_vis):
+                scene = (vis.scenes, tag.src)
                 if vis.scenes is None or tag.src is None:
                     return None
-                if tag.src not in scene_check_cache:
-                    scene_check_cache[tag.src] = check_scene_file(repo, vis, tag.src)
-                if scene_check_cache[tag.src]:
-                    raise StandaloneSceneError('; '.join(scene_check_cache[tag.src]))
+                if scene not in scene_check_cache:
+                    scene_check_cache[scene] = check_scene_file(repo, vis, tag.src)
+                if scene_check_cache[scene]:
+                    raise StandaloneSceneError('; '.join(scene_check_cache[scene]))
                 try:
-                    if tag.src not in scene_hash_cache:
-                        scene_hash_cache[tag.src] = scene_version_hash(repo, vis, tag.src)
+                    if scene not in scene_hash_cache:
+                        scene_hash_cache[scene] = scene_version_hash(repo, vis, tag.src)
                 except (ValueError, OSError) as exc:
                     raise StandaloneSceneError(str(exc)) from exc
                 return standalone_player(
-                    tag, vis, site_base, _lang, scene_hash_cache[tag.src]
+                    tag, vis, site_base, _lang, scene_hash_cache[scene]
                 )
 
             try:
@@ -814,7 +842,7 @@ def collect_projection_data(course_repo: Path, config, identity,
                 missing_traces = [tag for tag in missing if not tag.is_standalone]
                 missing_scenes = [tag for tag in missing if tag.is_standalone]
                 if missing_traces:
-                    if not vis.tracer:
+                    if not page_vis.tracer:
                         errors.append(
                             f"{rel}: [VIS] {len(missing_traces)} trace tag(s) require a configured "
                             f"tracer (set templates/shell/traces) or use src=\"...\" for a standalone scene"
@@ -824,12 +852,13 @@ def collect_projection_data(course_repo: Path, config, identity,
                         # instead; `publishing check` names each tag's source line.
                         errors.append(
                             f"{rel}: [VIS] {len(missing_traces)} tag(s) without a trace; run "
-                            f"`{generate_command(vis)}`"
+                            f"`{generate_command(page_vis)}`"
                         )
                 if missing_scenes:
                     errors.append(
                         f"{rel}: [VIS] {len(missing_scenes)} standalone visualization(s) require "
-                        f"visualizations.scenes in course-publishing.json"
+                        + ("an internal/scenes directory" if lesson.note is not None
+                           else "visualizations.scenes in course-publishing.json")
                     )
                 continue
             converted = body.split('\n')
@@ -923,6 +952,10 @@ def write_projection(out_dir: Path, files: dict[str, str],
     if config.visualizations is not None and config.visualizations.scenes is not None:
         from .visualization_scenes import copy_standalone_scenes
         copy_standalone_scenes(config.visualizations, config.course_repo, out_dir / "public")
+    for options in scene_sources(config.course_repo, config):
+        from .visualization_scenes import copy_standalone_scenes
+        copy_standalone_scenes(options, config.course_repo, out_dir / "public",
+                               skip_suffixes=UNPUBLISHED_SCENE_SUFFIXES)
     (out_dir / 'nav.json').write_text(
         json.dumps(nav, ensure_ascii=False, indent=2, sort_keys=True)
         + '\n', encoding='utf-8')

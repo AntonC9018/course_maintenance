@@ -67,6 +67,7 @@ from .site_assets import (
     version_html_asset_urls,
 )
 from .visualization_config import contained_path
+from .video_notes import UNPUBLISHED_SCENE_SUFFIXES, scene_sources
 from .visualization_scenes import (
     copy_standalone_scenes,
     standalone_head_entries,
@@ -270,7 +271,7 @@ def generate_astro_config(config, identity, starlight_sidebar,
     if pg is not None:
         pg_url = base_prefix + "/" + pg.route.strip("/") + "/"
         entries.append({"tag": "meta", "attrs": {"name": "cv-playground-url", "content": pg_url}})
-    if vis is not None and vis.scenes is not None:
+    if (vis is not None and vis.scenes is not None) or scene_sources(config.course_repo, config):
         entries.extend(standalone_head_entries(base))
     head_rendered = json.dumps(entries, ensure_ascii=False)
     lines = [
@@ -520,6 +521,12 @@ def write_site_project(out_dir: Path, files: dict[str, str], copy_list,
     vis = getattr(config, "visualizations", None)
     if vis is not None and vis.scenes is not None:
         copy_standalone_scenes(vis, config.course_repo, public)
+        write_standalone_runtime_assets(public)
+    video_scenes = scene_sources(config.course_repo, config)
+    for options in video_scenes:
+        copy_standalone_scenes(options, config.course_repo, public,
+                               skip_suffixes=UNPUBLISHED_SCENE_SUFFIXES)
+    if video_scenes:
         write_standalone_runtime_assets(public)
     pg = getattr(config, "playground", None)
     if pg is not None:

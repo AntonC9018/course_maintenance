@@ -525,7 +525,8 @@ def _with_hint_script(html_text: str, dest_rel: str) -> str:
     return html_text + script if end < 0 else html_text[:end] + script + html_text[end:]
 
 
-def copy_standalone_scenes(options: VisualizationOptions, repo: Path, public: Path) -> None:
+def copy_standalone_scenes(options: VisualizationOptions, repo: Path, public: Path,
+                           *, skip_suffixes: tuple[str, ...] = ()) -> None:
     """Copy configured standalone visualization scene files into ``public/<scenes_route>/``.
 
     Local relative asset URLs inside copied ``.html`` scenes are cache-busted with
@@ -538,6 +539,8 @@ def copy_standalone_scenes(options: VisualizationOptions, repo: Path, public: Pa
     dest_root = public / Path(*options.scenes_route.strip('/').split('/'))
     hash_cache: dict[Path, str] = {}
     for src_abs, rel in list_scene_files(scenes_dir):
+        if rel.endswith(skip_suffixes):
+            continue
         target = dest_root / Path(*rel.split('/'))
         target.parent.mkdir(parents=True, exist_ok=True)
         if rel.endswith('.html'):

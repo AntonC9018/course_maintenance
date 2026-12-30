@@ -92,6 +92,34 @@ names belong in `route_sections`, not special cases in the algorithm.
 `backlink_labels` optionally overrides the source backlink text per
 configured language; English/Russian defaults remain.
 
+## Video notes
+
+`videos` publishes the notes of the course's videos:
+
+```json
+"videos": {
+  "root": "videos",
+  "route": "videos",
+  "link_labels": {"en": "notes", "ru": "конспект"}
+}
+```
+
+These are the defaults, so `"videos": {}` is enough. The directory may be missing until the
+first notes exist. It must not overlap a language root.
+
+- Every `notes.<language>.md` below `root` becomes a page when the site has that language.
+  Transcripts, research and other files under `internal/` are never published.
+- The page address is `/<language>/<route>/<course folder>/<YouTube ID>/`, lowercased, with the ID
+  from `internal/video.json`. Renumbering or renaming a video folder does not change it.
+- Notes are generated files. Metadata generation adds no `slug:` or backlink to them.
+  Notes with several H1 sections take the video's title as the page title.
+- `<visualization src="scene.html">` in notes means `internal/scenes/scene.html` of the same
+  video. The build copies those scenes into the site; do not copy them by hand.
+- On the site, a lesson's first link to a video is followed by a link to its notes in the same
+  language. Lesson sources stay unchanged.
+
+Name the sidebar groups with `navigation.group_labels`, using the route and course folder names.
+
 ## Site assets
 
 `site_assets` ships course-owned static files with the site and includes them on every page:
@@ -159,3 +187,21 @@ step outputs when `GITHUB_OUTPUT` is set. The shared workflow and composite
 action consume those outputs; course JSON does not duplicate toolchain
 versions. Course workflows retain only triggers, permissions, checkout,
 the local shared action call, and GitHub Pages artifact/deploy operations.
+
+## Pull-request previews
+
+`preview/build.sh` builds the site into `preview-site/` with links that stay inside the preview.
+A course connects it to Netlify with a `netlify.toml` at its root:
+
+```toml
+[build]
+command = "bash course_maintenance/preview/build.sh"
+publish = "preview-site"
+# Only pull requests are built here; GitHub Pages serves the public site.
+ignore = "test \"$CONTEXT\" != deploy-preview"
+
+[build.environment]
+NODE_VERSION = "22"
+```
+
+Courses with compiler-generated traces need their flake's toolchain, which Netlify does not have.

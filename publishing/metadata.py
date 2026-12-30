@@ -434,6 +434,9 @@ def collect_metadata_state(course_repo: Path, config, inventory,
     for rel in sorted(rels):
         lesson = by_rel[rel]
         lang = lesson.language
+        if lesson.note is not None:
+            final[rel] = f"{lang}/{lesson.note.route}"
+            continue
         try:
             text = lesson.source_path.read_text(encoding="utf-8")
         except OSError as exc:
@@ -548,6 +551,8 @@ def validate_all_metadata(course_repo: Path, config, inventory,
     # `final` and already reported; skip them here to avoid noise.
     for rel in sorted(final):
         lesson = by_rel[rel]
+        if lesson.note is not None:
+            continue
         try:
             text = lesson.source_path.read_text(encoding="utf-8")
         except OSError as exc:
@@ -617,6 +622,8 @@ def run_metadata_generate(course_repo: Path, args) -> int:
     by_rel = {le.repo_rel: le for le in inventory.lessons}
     for rel in sorted(final):
         lesson = by_rel[rel]
+        if lesson.note is not None:
+            continue
         try:
             original = lesson.source_path.read_text(encoding="utf-8")
         except OSError as exc:

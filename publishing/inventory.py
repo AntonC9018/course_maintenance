@@ -23,6 +23,7 @@ from pathlib import Path
 
 from .config import PublishingConfig, check_exact_resolution
 from .config import ConfigError
+from .video_notes import VideoNote, config_notes
 
 
 class InventoryError(Exception):
@@ -45,6 +46,8 @@ class Lesson:
     source_path: Path
     repo_rel: str
     language: str
+    # Set for video notes, whose address is derived instead of stored in the source.
+    note: VideoNote | None = None
 
 
 @dataclass(frozen=True)
@@ -163,6 +166,16 @@ def build_inventory(course_repo: Path | str,
                     continue
                 found.append(Lesson(source_path=p.resolve(),
                                     repo_rel=rel, language=assigned))
+
+    try:
+        notes = config_notes(repo, config)
+    except (ValueError, OSError) as exc:
+        raise InventoryError(str(exc), rule="CFG-2", path=cfg_path,
+                             hint="fix: repair the video folder or the videos "
+                                  "settings; operation: publishing check") from exc
+    found.extend(Lesson(source_path=note.path, language=note.language, note=note,
+                        repo_rel=note.path.relative_to(repo).as_posix())
+                 for note in notes)
 
     # CFG-6: folded duplicate source paths are ambiguous.
     seen: dict[str, str] = {}
